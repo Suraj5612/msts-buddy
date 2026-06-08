@@ -19,6 +19,7 @@ from services.file_service import (
     _extract_block,
     _extract_all_blocks,
     _extract_value,
+    _extract_inner,
     _extract_name,
 )
 from services.logger_service import LoggerService
@@ -254,80 +255,137 @@ class DependencyReport:
 
 # ── Parsers ───────────────────────────────────────────────────────────────────
 
+def _leading_quoted(block: str) -> str:
+    """Extract the first quoted string at the start of a block (after optional whitespace).
+    Handles: Player_Service_Definition ( "name" ... ) and Service_Definition ( "name" 16200 ... )
+    """
+    import re as _re
+    m = _re.match(r'\s*"([^"]+)"', block)
+    return m.group(1).strip() if m else ""
+
+
+def _extract_service_name_from_block(block: str) -> str:
+    """
+    Try every known MSTS format to extract a service name from a block's inner content.
+
+    Formats handled (in priority order):
+      0)  "My Service"  ... (leading quoted — most common in modern Indian routes)
+      A)  Serial ( 0  Service_Name ( My Service ) )
+      D)  Service_Name ( My Service )
+      B)  Service_Definition ( Name ( My Service ) )
+      E)  Name ( My Service )
+      F)  any "quoted string" anywhere in block
+    """
+    import re as _re
+
+    # 0  Leading quoted string — "name" [optional number/stuff]
+    v = _leading_quoted(block)
+    if v:
+        log.debug("  name via leading-quoted: %r", v)
+        return v
+
+    # A  Serial > Service_Name
+    serial = _extract_block(block, "Serial")
+    if serial:
+        v = _extract_inner(serial, "Service_Name")
+        if v:
+            log.debug("  name via Serial>Service_Name: %r", v)
+            return v
+
+    # D  Service_Name directly in block
+    v = _extract_inner(block, "Service_Name")
+    if v:
+        log.debug("  name via Service_Name: %r", v)
+        return v
+
+    # B  Service_Definition > Name
+    svc_def = _extract_block(block, "Service_Definition")
+    if svc_def:
+        v = _extract_name(svc_def)
+        if v:
+            log.debug("  name via Service_Definition>Name: %r", v)
+            return v
+
+    # E  Name directly in block
+    v = _extract_name(block)
+    if v:
+        log.debug("  name via Name: %r", v)
+        return v
+
+    # F  Any quoted string anywhere in block
+    m = _re.search(r'"([^"]{2,})"', block)
+    if m:
+        v = m.group(1).strip()
+        log.debug("  name via quoted fallback: %r", v)
+        return v
+
+    log.debug("  name extraction FAILED.  Block (200 chars): %r", block[:200])
+    return ""
+
+
 class ActivityParser:
     """
     Step 1 — parse .act file for service names (idea.txt §Step 1).
 
-    Player service is in Player_Service_Definition.  Two formats seen in the wild:
+    Player service patterns (all handled):
+        Serial ( 0  Service_Name ( name ) )
+        Service_Definition ( Name ( name ) )
+        Service_Definition ( name )
+        Service_Name ( name )
+        Name ( name )
+        "name"
 
-        Format A — Serial block:
-            Player_Service_Definition (
-                Serial ( 0
-                    Service_Name ( 12908 Maharashtra Sampark Kranti Express )
-                )
-            )
-
-        Format B — Service_Definition block:
-            Player_Service_Definition (
-                Service_Definition (
-                    Name ( 12908 Maharashtra Sampark Kranti Express )
-                )
-            )
-
-    AI / traffic services are in Traffic_Definition:
-
-        Traffic_Definition (
-            Service_Definition ( Name ( 12901 Gujarat Mail ) )
-            Service_Definition ( 12298 Pune - Ahmedabad Duronto Express )
-        )
-
-    Each Service_Definition entry maps to SERVICES/<name>.srv  (idea.txt §Step 2).
+    AI/traffic services are in Traffic_Definition → Service_Definition blocks.
+    Each maps to SERVICES/<name>.srv  (idea.txt §Step 2).
     """
 
     def parse(self, act_path: Path) -> dict:
+        import re as _re
         text = _read_msts_file(act_path)
+        log.debug("Parsing: %s  (%d chars)", act_path.name, len(text))
 
-        # Activity name from header
+        # Activity name
         header   = _extract_block(text, "Tr_Activity_Header")
         act_name = _extract_name(header or text) or act_path.stem
+        log.debug("Activity name: %r", act_name)
 
         # ── Player service name ───────────────────────────────────────────
         ps_block       = _extract_block(text, "Player_Service_Definition")
         player_service = ""
         if ps_block:
-            # Format A: Serial ( … Service_Name ( name ) … )
-            serial_block = _extract_block(ps_block, "Serial")
-            if serial_block:
-                player_service = _extract_inner(serial_block, "Service_Name")
-
-            # Format B: Service_Definition ( Name ( name ) )
-            if not player_service:
-                svc_def_block = _extract_block(ps_block, "Service_Definition")
-                if svc_def_block:
-                    player_service = _extract_name(svc_def_block)
-
-            # Fallback: any Name directly in the block
-            if not player_service:
-                player_service = _extract_name(ps_block)
+            log.debug("Player_Service_Definition found (%d chars)", len(ps_block))
+            player_service = _extract_service_name_from_block(ps_block)
+        else:
+            log.warning("Player_Service_Definition block NOT FOUND in %s", act_path.name)
 
         # Inline Train_Config / PathID as fallback when .srv not found
         player_consist = _extract_inner(ps_block, "Train_Config") if ps_block else ""
         player_path    = _extract_inner(ps_block, "PathID")       if ps_block else ""
+        log.debug("Player: service=%r  consist=%r  path=%r",
+                  player_service, player_consist, player_path)
 
-        # ── Traffic / AI services  (idea.txt: each → .srv file) ──────────
+        # ── Traffic / AI services → .srv (idea.txt Step 2) ───────────────
         traffic_services: list[str] = []
         trf_block = _extract_block(text, "Traffic_Definition")
         if trf_block:
             for svc_blk in _extract_all_blocks(trf_block, "Service_Definition"):
-                # Try Name ( ... ) first, then treat whole block as the name
-                name = _extract_name(svc_blk)
+                # Most common: "Service Name" 16200   (leading quoted string)
+                name = _leading_quoted(svc_blk)
                 if not name:
-                    # Direct value: Service_Definition ( 12901 Gujarat Mail )
-                    name = svc_blk.strip()
+                    # Fallback: Name ( value ) sub-key
+                    name = _extract_name(svc_blk)
+                if not name:
+                    # Last resort: strip sub-blocks, take plain text
+                    plain = _re.sub(r'\([^()]*\)', '', svc_blk).strip()
+                    name  = plain.strip("\" \t\r\n") or svc_blk.strip("\" ()\t\r\n")
+                name = name.strip()
                 if name:
                     traffic_services.append(name)
+            log.debug("Traffic services (%d): %s", len(traffic_services), traffic_services[:5])
+        else:
+            log.debug("No Traffic_Definition block in %s", act_path.name)
 
-        # ── Inline AI trains (AI_Activity, some MSTS versions) ───────────
+        # ── Inline AI trains (AI_Activity — some MSTS versions) ──────────
         ai_services: list[dict] = []
         ai_block = _extract_block(text, "AI_Activity")
         if ai_block:
@@ -337,6 +395,7 @@ class ActivityParser:
                     "consist": _extract_inner(blk, "Train_Config"),
                     "path":    _extract_inner(blk, "PathID"),
                 })
+            log.debug("Inline AI services: %d", len(ai_services))
 
         return {
             "activity_name":    act_name,
@@ -456,8 +515,26 @@ class DependencyResolver:
         act_name   = parsed["activity_name"]
         missing: list[dict] = []
 
+        # Log parse summary so user can see what was extracted
+        ps = parsed["player_service"]
+        ts = parsed["traffic_services"]
+        self._log.info(f"Parsed '{act_name}'")
+        self._log.info(f"  Player service : {ps or '(not found — check DEBUG log)'}")
+        self._log.info(f"  Traffic services ({len(ts)}): {', '.join(ts[:5])}{'...' if len(ts) > 5 else ''}")
+
+        if not ps:
+            # Dump raw block so user can report the format
+            from services.file_service import _read_msts_file, _extract_block
+            raw = _read_msts_file(act_path)
+            blk = _extract_block(raw, "Player_Service_Definition")
+            self._log.warning(
+                "Could not extract player service name. "
+                f"Player_Service_Definition block (first 300 chars): "
+                f"{repr(blk[:300]) if blk else 'BLOCK NOT FOUND'}"
+            )
+
         # ── Player train ──────────────────────────────────────────────────
-        _prog(15, f"Resolving player service: {parsed['player_service'] or '(unknown)'}")
+        _prog(15, f"Resolving player service: {ps or '(not extracted)'}")
         player = self._resolve_train(
             label="Player Train",
             service_name=parsed["player_service"],

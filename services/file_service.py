@@ -9,10 +9,14 @@ from models.route import Route
 
 
 def _read_msts_file(path: Path) -> str:
-    for enc in ("utf-8-sig", "windows-1252", "latin-1"):
+    """Read an MSTS file, trying UTF-16 first (MSTS binary-text format uses UTF-16 LE with BOM)."""
+    for enc in ("utf-16", "utf-8-sig", "windows-1252", "latin-1"):
         try:
-            return path.read_text(encoding=enc)
-        except (UnicodeDecodeError, OSError):
+            text = path.read_text(encoding=enc)
+            # Sanity check: decoded text should not be mostly null/space padding
+            if text and text.count("\x00") / max(len(text), 1) < 0.1:
+                return text
+        except (UnicodeDecodeError, OSError, ValueError):
             continue
     return ""
 
@@ -224,7 +228,8 @@ class FileService:
         # Header fields
         header_block = _extract_block(text, "Tr_Activity_Header")
         name = _extract_name(header_block or text) or file_path.stem
-        route_id = _extract_value(header_block or text, "RouteID")
+        src = header_block or text
+        route_id = _extract_quoted(src, "RouteID") or _extract_inner(src, "RouteID")
         description = _extract_quoted(header_block or text, "Description")
         start_time = _extract_value(header_block or text, "StartTime")
         duration = ""
@@ -322,7 +327,7 @@ class FileService:
     def detect_route_from_activity(self, act_path: Path) -> str:
         """Parse RouteID from an .act file to find its route folder."""
         text = _read_msts_file(act_path)
-        route_id = _extract_value(text, "RouteID")
+        route_id = _extract_quoted(text, "RouteID") or _extract_inner(text, "RouteID")
         if not route_id:
             return ""
         # Match against existing route folders (case-insensitive)

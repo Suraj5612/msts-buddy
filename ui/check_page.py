@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui import theme
-from ui.widgets import ProgressPanel, SectionTitle, Separator, Worker
+from ui.widgets import LogPanel, ProgressPanel, SectionTitle, Separator, Worker
 from core.activity_checker import CheckStatus, DependencyReport, TrainDependency
 
 
@@ -242,6 +242,7 @@ class CheckPage(QWidget):
         self._file_service = None
         self._worker: Worker | None = None
         self._report: DependencyReport | None = None
+        self._act_path: Path | None = None
         self._act_paths: dict[str, Path] = {}
         self._build_ui()
 
@@ -251,6 +252,9 @@ class CheckPage(QWidget):
     def set_file_service(self, fs) -> None:
         self._file_service = fs
         self._refresh_routes()
+
+    def append_log(self, level: str, message: str) -> None:
+        self._log_panel.append_entry(level, message)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -319,6 +323,23 @@ class CheckPage(QWidget):
         self._tree.setIndentation(16)
         root.addWidget(self._tree, 1)
 
+        # ── Parse log (shows what was extracted from .act) ────────────────
+        log_row = QHBoxLayout()
+        log_lbl = QLabel("PARSE LOG")
+        log_lbl.setObjectName("section")
+        log_row.addWidget(log_lbl)
+        log_row.addStretch()
+        self._raw_btn = QPushButton("Show Raw .act Block")
+        self._raw_btn.setEnabled(False)
+        self._raw_btn.setFixedWidth(160)
+        self._raw_btn.clicked.connect(self._show_raw_block)
+        log_row.addWidget(self._raw_btn)
+        root.addLayout(log_row)
+
+        self._log_panel = LogPanel()
+        self._log_panel.setMaximumHeight(140)
+        root.addWidget(self._log_panel)
+
     # ── Data wiring ───────────────────────────────────────────────────────
 
     def _refresh_routes(self) -> None:
@@ -347,10 +368,13 @@ class CheckPage(QWidget):
 
         self._check_btn.setEnabled(False)
         self._export_btn.setEnabled(False)
+        self._raw_btn.setEnabled(False)
         self._tree.clear()
+        self._log_panel.clear()
         self._summary.reset()
         self._progress.reset()
-        self._report = None
+        self._report   = None
+        self._act_path = act_path
 
         def do_check(progress=None):
             return self._checker.check(route, act_path, progress)
@@ -364,6 +388,7 @@ class CheckPage(QWidget):
     def _on_done(self, report: DependencyReport) -> None:
         self._check_btn.setEnabled(True)
         self._export_btn.setEnabled(True)
+        self._raw_btn.setEnabled(True)
         self._report = report
 
         self._summary.update_report(report)
@@ -381,6 +406,30 @@ class CheckPage(QWidget):
         self._check_btn.setEnabled(True)
         self._progress.update(0, f"Error: {msg}")
         self.status_message.emit(f"Error: {msg}")
+
+    def _show_raw_block(self) -> None:
+        """Dump the raw Player_Service_Definition and Traffic_Definition blocks into the log panel."""
+        if not self._act_path:
+            return
+        from services.file_service import _read_msts_file, _extract_block, _extract_all_blocks
+        text = _read_msts_file(self._act_path)
+        ps = _extract_block(text, "Player_Service_Definition")
+        td = _extract_block(text, "Traffic_Definition")
+        self._log_panel.clear()
+        self._log_panel.append_entry(
+            "INFO",
+            f"=== Player_Service_Definition (first 400 chars) ===\n"
+            + (ps[:400] if ps else "BLOCK NOT FOUND"),
+        )
+        if td:
+            svcs = _extract_all_blocks(td, "Service_Definition")
+            self._log_panel.append_entry(
+                "INFO",
+                f"=== Traffic_Definition: {len(svcs)} Service_Definition blocks ===\n"
+                + "\n".join(f"  [{i+1}] {blk.strip()[:120]}" for i, blk in enumerate(svcs[:10])),
+            )
+        else:
+            self._log_panel.append_entry("WARNING", "Traffic_Definition block NOT FOUND")
 
     def _export_report(self) -> None:
         if not self._report:
