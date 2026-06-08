@@ -32,6 +32,11 @@ def _extract_quoted(text: str, key: str) -> str:
     return m.group(1) if m else ""
 
 
+def _extract_leading_quoted(text: str) -> str:
+    m = re.match(r'\s*"([^"]+)"', text or "")
+    return m.group(1).strip() if m else ""
+
+
 def _extract_inner(text: str, key: str) -> str:
     """Extract the FULL trimmed content of key ( ... ), supporting multiword unquoted values.
 
@@ -44,9 +49,36 @@ def _extract_inner(text: str, key: str) -> str:
     return content.strip() if content else ""
 
 
+def _clean_msts_value(value: str) -> str:
+    """Normalize a scalar MSTS value while preserving the user's filename text."""
+    v = (value or "").strip()
+    while len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        v = v[1:-1].strip()
+    return v
+
+
+def _normalize_msts_name(value: str) -> str:
+    """Case/quote/spacing insensitive key for matching MSTS file stems."""
+    return re.sub(r"\s+", " ", _clean_msts_value(value)).casefold()
+
+
+def _find_existing_file(directory: Path, filename: str) -> Path | None:
+    """Return the real directory entry for a filename, preserving on-disk casing."""
+    if not directory.exists():
+        return None
+    target = directory / filename
+    if not target.exists():
+        return None
+    wanted = filename.casefold()
+    for f in directory.iterdir():
+        if f.is_file() and f.name.casefold() == wanted:
+            return f
+    return target
+
+
 def _extract_name(text: str) -> str:
     """Try quoted Name, then multiword inner Name, then single-word Name."""
-    return (
+    return _clean_msts_value(
         _extract_quoted(text, "Name")
         or _extract_inner(text, "Name")
         or _extract_value(text, "Name")
@@ -172,42 +204,53 @@ class FileService:
         return {f.stem.lower() for f in self.list_consist_files()}
 
     def find_consist_file(self, name: str) -> Path | None:
-        target = self.consists_dir / f"{name}.con"
-        if target.exists():
-            return target
-        lower = name.lower()
+        clean_name = _clean_msts_value(name)
+        for candidate in dict.fromkeys((name, clean_name)):
+            found = _find_existing_file(self.consists_dir, f"{candidate}.con")
+            if found:
+                return found
+        wanted = _normalize_msts_name(clean_name)
         for f in self.list_consist_files():
-            if f.stem.lower() == lower:
+            if _normalize_msts_name(f.stem) == wanted:
                 return f
         return None
 
     def find_path_file(self, route_name: str, path_id: str) -> Path | None:
-        target = self.get_paths_dir(route_name) / f"{path_id}.pat"
-        if target.exists():
-            return target
-        lower = path_id.lower()
+        clean_path_id = _clean_msts_value(path_id)
+        paths_dir = self.get_paths_dir(route_name)
+        for candidate in dict.fromkeys((path_id, clean_path_id)):
+            found = _find_existing_file(paths_dir, f"{candidate}.pat")
+            if found:
+                return found
+        wanted = _normalize_msts_name(clean_path_id)
         for f in self.list_path_files(route_name):
-            if f.stem.lower() == lower:
+            if _normalize_msts_name(f.stem) == wanted:
                 return f
         return None
 
     def find_service_file(self, route_name: str, name: str) -> Path | None:
-        target = self.get_services_dir(route_name) / f"{name}.srv"
-        if target.exists():
-            return target
-        lower = name.lower()
+        clean_name = _clean_msts_value(name)
+        services_dir = self.get_services_dir(route_name)
+        for candidate in dict.fromkeys((name, clean_name)):
+            found = _find_existing_file(services_dir, f"{candidate}.srv")
+            if found:
+                return found
+        wanted = _normalize_msts_name(clean_name)
         for f in self.list_service_files(route_name):
-            if f.stem.lower() == lower:
+            if _normalize_msts_name(f.stem) == wanted:
                 return f
         return None
 
     def find_traffic_file(self, route_name: str, name: str) -> Path | None:
-        target = self.get_traffic_dir(route_name) / f"{name}.trf"
-        if target.exists():
-            return target
-        lower = name.lower()
+        clean_name = _clean_msts_value(name)
+        traffic_dir = self.get_traffic_dir(route_name)
+        for candidate in dict.fromkeys((name, clean_name)):
+            found = _find_existing_file(traffic_dir, f"{candidate}.trf")
+            if found:
+                return found
+        wanted = _normalize_msts_name(clean_name)
         for f in self.list_traffic_files(route_name):
-            if f.stem.lower() == lower:
+            if _normalize_msts_name(f.stem) == wanted:
                 return f
         return None
 
@@ -229,7 +272,7 @@ class FileService:
         header_block = _extract_block(text, "Tr_Activity_Header")
         name = _extract_name(header_block or text) or file_path.stem
         src = header_block or text
-        route_id = _extract_quoted(src, "RouteID") or _extract_inner(src, "RouteID")
+        route_id = _clean_msts_value(_extract_quoted(src, "RouteID") or _extract_inner(src, "RouteID"))
         description = _extract_quoted(header_block or text, "Description")
         start_time = _extract_value(header_block or text, "StartTime")
         duration = ""
@@ -239,9 +282,9 @@ class FileService:
 
         # Player service — Train_Config and PathID live INSIDE the Player_Service_Definition block
         ps_block = _extract_block(text, "Player_Service_Definition")
-        player_service = _extract_name(ps_block) if ps_block else ""
-        player_consist = _extract_value(ps_block, "Train_Config") if ps_block else ""
-        player_path = _extract_value(ps_block, "PathID") if ps_block else ""
+        player_service = (_extract_leading_quoted(ps_block) or _extract_name(ps_block)) if ps_block else ""
+        player_consist = _clean_msts_value(_extract_quoted(ps_block, "Train_Config") or _extract_inner(ps_block, "Train_Config")) if ps_block else ""
+        player_path = _clean_msts_value(_extract_quoted(ps_block, "PathID") or _extract_inner(ps_block, "PathID")) if ps_block else ""
 
         # AI services — each AI_Service_Definition block has its own Train_Config and PathID
         ai_services: list[ServiceRef] = []
@@ -250,8 +293,8 @@ class FileService:
             for ai_svc_block in _extract_all_blocks(ai_block, "AI_Service_Definition"):
                 ai_services.append(ServiceRef(
                     name=_extract_name(ai_svc_block) or "(unnamed AI)",
-                    consist_name=_extract_value(ai_svc_block, "Train_Config"),
-                    path_id=_extract_value(ai_svc_block, "PathID"),
+                    consist_name=_clean_msts_value(_extract_quoted(ai_svc_block, "Train_Config") or _extract_inner(ai_svc_block, "Train_Config")),
+                    path_id=_clean_msts_value(_extract_quoted(ai_svc_block, "PathID") or _extract_inner(ai_svc_block, "PathID")),
                 ))
 
         # Traffic service file references — Tr_Svc_Item ( "name" ) or Service_Definition ( "name" )
@@ -260,9 +303,14 @@ class FileService:
         if traffic_block:
             traffic_names = re.findall(r'\bTr_Svc_Item\s*\(\s*"([^"]+)"', traffic_block, re.IGNORECASE)
             if not traffic_names:
-                traffic_names = re.findall(
-                    r'\bService_Definition\s*\(\s*"?([^")\s]+)"?\s*\)', traffic_block, re.IGNORECASE
-                )
+                traffic_names = [
+                    quoted or unquoted
+                    for quoted, unquoted in re.findall(
+                        r'\bService_Definition\s*\(\s*(?:"([^"]+)"|([^\s()"]+))(?:\s+\d{4,5}\b)?',
+                        traffic_block,
+                        re.IGNORECASE,
+                    )
+                ]
 
         return Activity(
             name=name,
@@ -281,10 +329,10 @@ class FileService:
     def parse_service(self, file_path: Path) -> dict:
         text = _read_msts_file(file_path)
         # Try to get data from the Tr_Service_Definition block; fall back to full text
-        svc_block = _extract_block(text, "Tr_Service_Definition") or text
+        svc_block = _extract_block(text, "Tr_Service_Definition") or _extract_block(text, "Service_Definition") or text
         name    = _extract_name(svc_block) or file_path.stem
-        consist = _extract_inner(svc_block, "Train_Config")
-        path_id = _extract_inner(svc_block, "PathID")
+        consist = _clean_msts_value(_extract_quoted(svc_block, "Train_Config") or _extract_inner(svc_block, "Train_Config"))
+        path_id = _clean_msts_value(_extract_quoted(svc_block, "PathID") or _extract_inner(svc_block, "PathID"))
         return {"name": name, "consist": consist, "path_id": path_id, "file_path": file_path}
 
     def parse_consist(self, file_path: Path) -> Consist:
@@ -327,7 +375,7 @@ class FileService:
     def detect_route_from_activity(self, act_path: Path) -> str:
         """Parse RouteID from an .act file to find its route folder."""
         text = _read_msts_file(act_path)
-        route_id = _extract_quoted(text, "RouteID") or _extract_inner(text, "RouteID")
+        route_id = _clean_msts_value(_extract_quoted(text, "RouteID") or _extract_inner(text, "RouteID"))
         if not route_id:
             return ""
         # Match against existing route folders (case-insensitive)

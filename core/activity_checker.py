@@ -21,6 +21,7 @@ from services.file_service import (
     _extract_value,
     _extract_inner,
     _extract_name,
+    _clean_msts_value,
 )
 from services.logger_service import LoggerService
 
@@ -65,6 +66,8 @@ class ConsistInfo:
 
     @property
     def filename(self) -> str:
+        if self.con_path:
+            return self.con_path.name
         return f"{self.name}.con"
 
     @property
@@ -88,6 +91,8 @@ class PathInfo:
 
     @property
     def filename(self) -> str:
+        if self.pat_path:
+            return self.pat_path.name
         return f"{self.path_id}.pat"
 
     @property
@@ -105,6 +110,8 @@ class ServiceInfo:
 
     @property
     def filename(self) -> str:
+        if self.srv_path:
+            return self.srv_path.name
         return f"{self.name}.srv"
 
     @property
@@ -264,6 +271,24 @@ def _leading_quoted(block: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _leading_service_name(block: str) -> str:
+    """
+    Extract the service name from a Traffic_Definition Service_Definition block.
+
+    Handles both:
+        "12675 Kovai SF Express" 19200
+        amgrfr01 20700
+    """
+    import re as _re
+
+    quoted = _leading_quoted(block)
+    if quoted:
+        return quoted
+
+    m = _re.match(r'\s*([^\s()"]+)(?:\s+\d{4,5}\b|\s*$)', block)
+    return m.group(1).strip() if m else ""
+
+
 def _extract_service_name_from_block(block: str) -> str:
     """
     Try every known MSTS format to extract a service name from a block's inner content.
@@ -359,8 +384,8 @@ class ActivityParser:
             log.warning("Player_Service_Definition block NOT FOUND in %s", act_path.name)
 
         # Inline Train_Config / PathID as fallback when .srv not found
-        player_consist = _extract_inner(ps_block, "Train_Config") if ps_block else ""
-        player_path    = _extract_inner(ps_block, "PathID")       if ps_block else ""
+        player_consist = _clean_msts_value(_extract_inner(ps_block, "Train_Config")) if ps_block else ""
+        player_path    = _clean_msts_value(_extract_inner(ps_block, "PathID"))       if ps_block else ""
         log.debug("Player: service=%r  consist=%r  path=%r",
                   player_service, player_consist, player_path)
 
@@ -369,15 +394,17 @@ class ActivityParser:
         trf_block = _extract_block(text, "Traffic_Definition")
         if trf_block:
             for svc_blk in _extract_all_blocks(trf_block, "Service_Definition"):
-                # Most common: "Service Name" 16200   (leading quoted string)
-                name = _leading_quoted(svc_blk)
+                # Most common: "Service Name" 16200, also supports amgrfr01 20700
+                name = _leading_service_name(svc_blk)
                 if not name:
                     # Fallback: Name ( value ) sub-key
                     name = _extract_name(svc_blk)
                 if not name:
                     # Last resort: strip sub-blocks, take plain text
                     plain = _re.sub(r'\([^()]*\)', '', svc_blk).strip()
-                    name  = plain.strip("\" \t\r\n") or svc_blk.strip("\" ()\t\r\n")
+                    m = _re.match(r'\s*(?:"([^"]+)"|([^\s()"]+))(?:\s+\d{4,5}\b)?', plain)
+                    name = ((m.group(1) or m.group(2)) if m else "").strip() if m else ""
+                    name = name or plain.strip("\" \t\r\n") or svc_blk.strip("\" ()\t\r\n")
                 name = name.strip()
                 if name:
                     traffic_services.append(name)
@@ -392,8 +419,8 @@ class ActivityParser:
             for blk in _extract_all_blocks(ai_block, "AI_Service_Definition"):
                 ai_services.append({
                     "name":    _extract_name(blk) or "(unnamed AI)",
-                    "consist": _extract_inner(blk, "Train_Config"),
-                    "path":    _extract_inner(blk, "PathID"),
+                    "consist": _clean_msts_value(_extract_inner(blk, "Train_Config")),
+                    "path":    _clean_msts_value(_extract_inner(blk, "PathID")),
                 })
             log.debug("Inline AI services: %d", len(ai_services))
 
@@ -660,5 +687,14 @@ class ActivityChecker:
         act_path: Path,
         progress: ProgressCallback | None = None,
     ) -> DependencyReport:
+        route_name = self._route_from_activity_path(act_path, route_name)
         resolver = DependencyResolver(self._fs, route_name, self._log)
         return resolver.build_dependency_tree(act_path, progress)
+
+    @staticmethod
+    def _route_from_activity_path(act_path: Path, fallback: str) -> str:
+        """Use the route folder that actually contains the selected activity."""
+        parent = act_path.parent
+        if parent.name.casefold() == "activities" and parent.parent.name:
+            return parent.parent.name
+        return fallback
