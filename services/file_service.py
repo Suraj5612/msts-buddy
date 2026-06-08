@@ -9,7 +9,6 @@ from models.route import Route
 
 
 def _read_msts_file(path: Path) -> str:
-    """Read MSTS file trying common encodings."""
     for enc in ("utf-8-sig", "windows-1252", "latin-1"):
         try:
             return path.read_text(encoding=enc)
@@ -33,6 +32,48 @@ def _extract_name(text: str) -> str:
     if not result:
         result = _extract_value(text, "Name")
     return result
+
+
+def _extract_block(text: str, keyword: str) -> str:
+    """Return the inner content of the first `keyword ( ... )` block, tracking nested parens."""
+    m = re.search(rf'\b{re.escape(keyword)}\s*\(', text, re.IGNORECASE)
+    if not m:
+        return ""
+    start = m.end()
+    depth = 1
+    i = start
+    while i < len(text) and depth > 0:
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+        i += 1
+    return text[start : i - 1] if depth == 0 else ""
+
+
+def _extract_all_blocks(text: str, keyword: str) -> list[str]:
+    """Return inner contents of ALL `keyword ( ... )` blocks found in text."""
+    blocks: list[str] = []
+    search_from = 0
+    while True:
+        m = re.search(rf'\b{re.escape(keyword)}\s*\(', text[search_from:], re.IGNORECASE)
+        if not m:
+            break
+        abs_start = search_from + m.end()
+        depth = 1
+        i = abs_start
+        while i < len(text) and depth > 0:
+            if text[i] == "(":
+                depth += 1
+            elif text[i] == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            blocks.append(text[abs_start : i - 1])
+            search_from = i
+        else:
+            break
+    return blocks
 
 
 class FileService:
@@ -115,9 +156,38 @@ class FileService:
         target = self.consists_dir / f"{name}.con"
         if target.exists():
             return target
-        # Case-insensitive fallback
         lower = name.lower()
         for f in self.list_consist_files():
+            if f.stem.lower() == lower:
+                return f
+        return None
+
+    def find_path_file(self, route_name: str, path_id: str) -> Path | None:
+        target = self.get_paths_dir(route_name) / f"{path_id}.pat"
+        if target.exists():
+            return target
+        lower = path_id.lower()
+        for f in self.list_path_files(route_name):
+            if f.stem.lower() == lower:
+                return f
+        return None
+
+    def find_service_file(self, route_name: str, name: str) -> Path | None:
+        target = self.get_services_dir(route_name) / f"{name}.srv"
+        if target.exists():
+            return target
+        lower = name.lower()
+        for f in self.list_service_files(route_name):
+            if f.stem.lower() == lower:
+                return f
+        return None
+
+    def find_traffic_file(self, route_name: str, name: str) -> Path | None:
+        target = self.get_traffic_dir(route_name) / f"{name}.trf"
+        if target.exists():
+            return target
+        lower = name.lower()
+        for f in self.list_traffic_files(route_name):
             if f.stem.lower() == lower:
                 return f
         return None
@@ -133,31 +203,56 @@ class FileService:
     # ── File parsers ──────────────────────────────────────────────────────
 
     def parse_activity(self, file_path: Path) -> Activity:
+        from models.activity import ServiceRef
         text = _read_msts_file(file_path)
-        name = _extract_name(text) or file_path.stem
-        route_id = _extract_value(text, "RouteID")
-        description = _extract_quoted(text, "Description")
-        start_time = _extract_value(text, "StartTime")
+
+        # Header fields
+        header_block = _extract_block(text, "Tr_Activity_Header")
+        name = _extract_name(header_block or text) or file_path.stem
+        route_id = _extract_value(header_block or text, "RouteID")
+        description = _extract_quoted(header_block or text, "Description")
+        start_time = _extract_value(header_block or text, "StartTime")
         duration = ""
-        dm = re.search(r'\bDuration\s*\(\s*(\d+)\s+(\d+)\s*\)', text, re.IGNORECASE)
+        dm = re.search(r'\bDuration\s*\(\s*(\d+)\s+(\d+)\s*\)', header_block or text, re.IGNORECASE)
         if dm:
             duration = f"{dm.group(1)}h {dm.group(2)}m"
-        player_service = _extract_quoted(text, "Player_Service_Definition") or ""
-        if not player_service:
-            # Try extracting from Name inside Player_Service_Definition block
-            ps_match = re.search(r'Player_Service_Definition\s*\((.*?)(?=\nAI_Activity|\nTr_Activity_Objects|$)',
-                                  text, re.IGNORECASE | re.DOTALL)
-            if ps_match:
-                player_service = _extract_name(ps_match.group(1)) or ""
-        traffic_services: list[str] = re.findall(
-            r'\bService_Definition\s*\(\s*"?([^")\s]+)"?\s*\)', text, re.IGNORECASE
-        )
+
+        # Player service — Train_Config and PathID live INSIDE the Player_Service_Definition block
+        ps_block = _extract_block(text, "Player_Service_Definition")
+        player_service = _extract_name(ps_block) if ps_block else ""
+        player_consist = _extract_value(ps_block, "Train_Config") if ps_block else ""
+        player_path = _extract_value(ps_block, "PathID") if ps_block else ""
+
+        # AI services — each AI_Service_Definition block has its own Train_Config and PathID
+        ai_services: list[ServiceRef] = []
+        ai_block = _extract_block(text, "AI_Activity")
+        if ai_block:
+            for ai_svc_block in _extract_all_blocks(ai_block, "AI_Service_Definition"):
+                ai_services.append(ServiceRef(
+                    name=_extract_name(ai_svc_block) or "(unnamed AI)",
+                    consist_name=_extract_value(ai_svc_block, "Train_Config"),
+                    path_id=_extract_value(ai_svc_block, "PathID"),
+                ))
+
+        # Traffic service file references — Tr_Svc_Item ( "name" ) or Service_Definition ( "name" )
+        traffic_names: list[str] = []
+        traffic_block = _extract_block(text, "Traffic_Definition")
+        if traffic_block:
+            traffic_names = re.findall(r'\bTr_Svc_Item\s*\(\s*"([^"]+)"', traffic_block, re.IGNORECASE)
+            if not traffic_names:
+                traffic_names = re.findall(
+                    r'\bService_Definition\s*\(\s*"?([^")\s]+)"?\s*\)', traffic_block, re.IGNORECASE
+                )
+
         return Activity(
             name=name,
             route_id=route_id,
             file_path=file_path,
             player_service=player_service,
-            traffic_service_names=list(set(traffic_services)),
+            player_consist=player_consist,
+            player_path=player_path,
+            ai_services=ai_services,
+            traffic_service_names=list(dict.fromkeys(traffic_names)),  # deduplicated, order-preserving
             description=description,
             start_time=start_time,
             duration=duration,

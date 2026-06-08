@@ -134,32 +134,49 @@ class CheckPage(QWidget):
         self._export_btn.setEnabled(True)
         self._report_text = report.to_text()
 
-        overall_colors = {
+        status_color = {
             "Passed": theme.SUCCESS,
             "Warning": theme.WARNING,
             "Failed": theme.ERROR,
         }
+        status_mark = {"Passed": "✓", "Warning": "⚠", "Failed": "✗"}
 
-        # Group by category
+        # Group by category preserving insertion order
         categories: dict[str, list] = {}
         for item in report.items:
             categories.setdefault(item.category, []).append(item)
 
         for cat, items in categories.items():
-            cat_item = QTreeWidgetItem([cat, "", ""])
-            cat_item.setForeground(0, QColor(theme.TEXT_MUTED))
+            # Category header — show worst status badge
+            worst = max(
+                (i.status for i in items),
+                key=lambda s: {"Passed": 0, "Warning": 1, "Failed": 2}[s.value],
+            )
+            cat_color = status_color[worst.value]
+            cat_label = f"{cat}  ({len(items)} items)"
+            cat_item = QTreeWidgetItem([cat_label, f"{status_mark[worst.value]} {worst.value}", ""])
+            cat_item.setForeground(0, QColor(theme.TEXT))
+            cat_item.setForeground(1, QColor(cat_color))
             self._tree.addTopLevelItem(cat_item)
+
             for ci in items:
-                color = overall_colors.get(ci.status.value, theme.TEXT)
-                mark = {"Passed": "✓", "Warning": "⚠", "Failed": "✗"}.get(ci.status.value, "?")
+                color = status_color.get(ci.status.value, theme.TEXT)
+                mark = status_mark.get(ci.status.value, "?")
                 child = QTreeWidgetItem([ci.name, f"{mark} {ci.status.value}", ci.detail])
                 child.setForeground(1, QColor(color))
                 cat_item.addChild(child)
-            cat_item.setExpanded(True)
 
+            # Auto-expand categories that have failures or warnings
+            cat_item.setExpanded(worst.value != "Passed")
+
+        c = report.counts
         overall = report.overall.value
-        self._progress.update(100, f"Overall: {overall}")
-        self.status_message.emit(f"Check complete — {overall}")
+        summary = (
+            f"Overall: {overall}  —  "
+            f"{c['Passed']} passed, {c['Warning']} warnings, {c['Failed']} failed"
+        )
+        self._progress.update(100, summary)
+        self.status_message.emit(f"Check: {overall} ({c['Failed']} failed, {c['Warning']} warnings)")
 
     def _on_error(self, msg: str) -> None:
         self._check_btn.setEnabled(True)

@@ -21,7 +21,10 @@ class Activity:
     name: str
     route_id: str
     file_path: Path
-    player_service: str = ""
+    player_service: str = ""       # name of player service (for display)
+    player_consist: str = ""       # Train_Config from Player_Service_Definition
+    player_path: str = ""          # PathID from Player_Service_Definition
+    ai_services: list[ServiceRef] = field(default_factory=list)
     traffic_service_names: list[str] = field(default_factory=list)
     description: str = ""
     start_time: str = ""
