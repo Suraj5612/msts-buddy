@@ -1,0 +1,402 @@
+# MSTS Activity Manager - Product Specification
+
+## Overview
+
+Build a production-quality Windows desktop application called:
+
+**MSTS Activity Manager**
+
+Purpose:
+A utility suite for Microsoft Train Simulator (MSTS) and Open Rails users to manage activities, consists, services, paths, and activity packages.
+
+Primary audience:
+
+* MSTS users
+* Open Rails users
+* Route builders
+* Activity creators
+
+Technology Stack:
+
+* Python 3.12+
+* PySide6 (Qt for Python)
+* MVC / modular architecture
+* PyInstaller for EXE generation
+
+---
+
+# UI Requirements
+
+Create a modern production-grade desktop UI.
+
+Requirements:
+
+* Dark theme by default
+* Professional sidebar navigation
+* Responsive layouts
+* Status bar
+* Progress dialogs
+* Error dialogs
+* Logging panel
+* Search functionality where applicable
+* Modern icons
+
+Application Layout:
+
+Sidebar Navigation:
+
+* Dashboard
+* Install Activity
+* Check Activity
+* Package Activity
+* Replace Consists
+* Delete Items
+* Backup Manager
+* Settings
+
+Main Content Area:
+
+* Dynamic pages
+
+Footer:
+©️ 2026 Suraj Kumar Jena
+
+Version information:
+MSTS Activity Manager v1.0
+
+---
+
+# Project Structure
+
+MSTS-Activity-Manager/
+
+main.py
+
+ui/
+dashboard_page.py
+install_page.py
+check_page.py
+package_page.py
+replace_page.py
+delete_page.py
+backup_page.py
+settings_page.py
+
+core/
+activity_installer.py
+activity_checker.py
+activity_packager.py
+consist_replacer.py
+broken_consist_fixer.py
+activity_deleter.py
+consist_deleter.py
+
+services/
+file_service.py
+backup_service.py
+logger_service.py
+settings_service.py
+
+models/
+activity.py
+consist.py
+route.py
+
+assets/
+icons/
+images/
+
+backups/
+logs/
+
+config/
+settings.json
+
+---
+
+# Application Setup
+
+On first launch:
+
+User selects MSTS/Open Rails root folder.
+
+Validate existence of:
+
+* ROUTES
+* TRAINS
+* GLOBAL
+
+Store path in settings.json.
+
+All operations use this root path.
+
+---
+
+# V1 Features
+
+## 1. Activity Installer
+
+Input:
+
+* ZIP
+* RAR
+* 7Z
+
+Functionality:
+
+* Extract package
+* Detect activity files
+* Install files into correct MSTS folders
+* Backup existing files before overwrite
+
+Install:
+
+* .act
+* .srv
+* .pat
+* .trf
+* .con
+
+Show installation summary.
+
+---
+
+## 2. Activity Checker
+
+Select an activity.
+
+Check:
+
+* Missing consists
+* Missing locomotives (.eng)
+* Missing wagons (.wag)
+* Missing services
+* Missing paths
+* Missing traffic files
+
+Generate validation report.
+
+Status:
+
+* Passed
+* Warning
+* Failed
+
+Export report to TXT.
+
+---
+
+## 3. Activity Packager
+
+Select activity.
+
+Automatically collect dependencies:
+
+* .act
+* .srv
+* .pat
+* .trf
+* .con
+
+Generate ZIP package.
+
+Also generate stock report:
+
+Required rolling stock:
+
+* ENG files
+* WAG files
+
+Export ZIP package.
+
+---
+
+## 4. Broken Consist Replacer
+
+Detect activities referencing missing consists.
+
+Example:
+
+Missing:
+Rajdhani_WAP7.con
+
+User chooses replacement:
+Rajdhani_WAP4.con
+
+Tool updates all references.
+
+Create backup before modification.
+
+---
+
+## 5. Backup Manager
+
+Every destructive operation automatically creates backups.
+
+Operations:
+
+* View backups
+* Restore backup
+* Delete backup
+
+Timestamped backup folders.
+
+---
+
+# V2 Features
+
+## 6. Global Consist Replacer
+
+Replace a consist across:
+
+* Activities
+* Services
+* Traffic files
+
+Example:
+
+Replace:
+WAP4_RAJ.con
+
+With:
+WAP7_RAJ.con
+
+Apply globally.
+
+Create backup before modification.
+
+---
+
+## 7. Activity Consist Replacer
+
+Replace consist only inside selected activity.
+
+Does not affect other activities.
+
+Useful for custom activity editing.
+
+---
+
+## 8. Consist Deleter
+
+Select consist.
+
+Check usage.
+
+Display:
+
+Used By:
+
+* Activity A
+* Activity B
+* Activity C
+
+Delete options:
+
+* Delete
+* Backup then delete
+* Force delete
+
+---
+
+## 9. Activity Deleter
+
+Delete activity and related files.
+
+Remove:
+
+* .act
+* .srv
+* .pat
+* .trf
+
+Optional:
+Delete associated consists.
+
+Always create backup first.
+
+---
+
+## 10. Dependency Viewer
+
+Display activity dependency tree.
+
+Example:
+
+Activity
+├── Service
+│   ├── Path
+│   └── Consist
+└── Traffic
+
+Tree view interface.
+
+---
+
+## 11. Route Scanner
+
+Generate route statistics.
+
+Display:
+
+* Routes
+* Activities
+* Services
+* Paths
+* Traffic files
+* Consists
+
+Export report.
+
+---
+
+# Non-Functional Requirements
+
+Performance:
+
+* Handle large MSTS installations
+* Handle thousands of consists
+
+Reliability:
+
+* No destructive operation without backup
+
+Logging:
+
+* Log every operation
+
+Logs folder:
+logs/
+
+Error Handling:
+
+* Graceful failures
+* User-friendly error dialogs
+
+Code Quality:
+
+* Modular architecture
+* Type hints
+* Docstrings
+* Clean code principles
+
+Packaging:
+
+* Buildable with PyInstaller
+* Single EXE distribution
+
+---
+
+# Future Enhancements
+
+* Consist Editor
+* Drag-and-drop consist builder
+* Activity Creator
+* Route Repair Tool
+* Missing Stock Finder
+* Open Rails integration
+* Automatic stock dependency detection
+* Online update system
+
+Goal:
+Create the best all-in-one MSTS/Open Rails utility suite with a modern UI that replaces the need for multiple legacy tools.

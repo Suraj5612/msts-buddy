@@ -1,0 +1,167 @@
+from __future__ import annotations
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QHBoxLayout, QLabel, QMainWindow, QStackedWidget,
+    QStatusBar, QWidget,
+)
+
+from services.settings_service import SettingsService
+from services.logger_service import LoggerService
+from services.file_service import FileService
+from services.backup_service import BackupService
+from core.activity_installer import ActivityInstaller
+from core.activity_checker import ActivityChecker
+from core.activity_packager import ActivityPackager
+from core.consist_replacer import ConsistReplacer
+from core.activity_deleter import ActivityDeleter
+
+from ui.sidebar import Sidebar
+from ui.dashboard_page import DashboardPage
+from ui.install_page import InstallPage
+from ui.check_page import CheckPage
+from ui.package_page import PackagePage
+from ui.replace_page import ReplacePage
+from ui.delete_page import DeletePage
+from ui.backup_page import BackupPage
+from ui.settings_page import SettingsPage
+from ui import theme
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._settings = SettingsService.instance()
+        self._logger = LoggerService.instance()
+        self._fs: FileService | None = None
+        self._backup_svc: BackupService | None = None
+
+        self.setWindowTitle("MSTS Activity Manager v1.0")
+        self.setMinimumSize(1100, 720)
+        self.resize(1280, 800)
+
+        self._build_ui()
+        self._wire_services()
+        self._refresh_all()
+
+        # Listen for new log entries
+        self._logger.signals.new_entry.connect(self._on_log_entry)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Sidebar
+        self._sidebar = Sidebar()
+        self._sidebar.page_requested.connect(self._navigate)
+        root.addWidget(self._sidebar)
+
+        # Pages
+        self._stack = QStackedWidget()
+        root.addWidget(self._stack, 1)
+
+        self._pages: dict[str, QWidget] = {}
+        for page_id, PageClass in [
+            ("dashboard", DashboardPage),
+            ("install", InstallPage),
+            ("check", CheckPage),
+            ("package", PackagePage),
+            ("replace", ReplacePage),
+            ("delete", DeletePage),
+            ("backup", BackupPage),
+            ("settings", SettingsPage),
+        ]:
+            page = PageClass()
+            self._stack.addWidget(page)
+            self._pages[page_id] = page
+
+        # Status bar
+        sb = QStatusBar()
+        self.setStatusBar(sb)
+        self._status_lbl = QLabel("Ready")
+        sb.addWidget(self._status_lbl)
+        sb.addPermanentWidget(QLabel("MSTS Activity Manager v1.0  |  © 2026 Suraj Kumar Jena"))
+
+    def _wire_services(self) -> None:
+        self._rebuild_services()
+
+        # Connect settings signals
+        settings_page: SettingsPage = self._pages["settings"]  # type: ignore
+        settings_page.set_settings_service(self._settings)
+        settings_page.settings_saved.connect(self._on_settings_saved)
+        settings_page.status_message.connect(self._show_status)
+
+        # Wire status signals for all pages that have them
+        for pid, page in self._pages.items():
+            if hasattr(page, "status_message"):
+                page.status_message.connect(self._show_status)
+
+    def _rebuild_services(self) -> None:
+        if self._settings.is_configured():
+            root = self._settings.get_msts_root()
+            self._fs = FileService(root)
+            backups_dir = Path(__file__).parent.parent / "backups"
+            self._backup_svc = BackupService(backups_dir)
+            self._wire_core()
+        else:
+            self._fs = None
+            self._backup_svc = None
+
+    def _wire_core(self) -> None:
+        if not self._fs or not self._backup_svc:
+            return
+
+        install_page: InstallPage = self._pages["install"]  # type: ignore
+        installer = ActivityInstaller(self._fs, self._backup_svc, self._logger)
+        install_page.set_installer(installer)
+
+        check_page: CheckPage = self._pages["check"]  # type: ignore
+        checker = ActivityChecker(self._fs, self._logger)
+        check_page.set_checker(checker)
+        check_page.set_file_service(self._fs)
+
+        package_page: PackagePage = self._pages["package"]  # type: ignore
+        packager = ActivityPackager(self._fs, self._logger)
+        package_page.set_packager(packager)
+        package_page.set_file_service(self._fs)
+
+        replace_page: ReplacePage = self._pages["replace"]  # type: ignore
+        replacer = ConsistReplacer(self._fs, self._backup_svc, self._logger)
+        replace_page.set_replacer(replacer)
+        replace_page.set_file_service(self._fs)
+
+        delete_page: DeletePage = self._pages["delete"]  # type: ignore
+        deleter = ActivityDeleter(self._fs, self._backup_svc, self._logger)
+        delete_page.set_deleter(deleter)
+        delete_page.set_file_service(self._fs)
+
+        backup_page: BackupPage = self._pages["backup"]  # type: ignore
+        backup_page.set_backup_service(self._backup_svc)
+
+    def _refresh_all(self) -> None:
+        configured = self._settings.is_configured()
+        dashboard: DashboardPage = self._pages["dashboard"]  # type: ignore
+        dashboard.refresh(self._fs, self._backup_svc, configured)
+        backup_page: BackupPage = self._pages["backup"]  # type: ignore
+        backup_page.refresh()
+
+    def _navigate(self, page_id: str) -> None:
+        page = self._pages.get(page_id)
+        if page:
+            self._stack.setCurrentWidget(page)
+        self._sidebar.set_active(page_id)
+
+    def _on_settings_saved(self) -> None:
+        self._rebuild_services()
+        self._refresh_all()
+
+    def _show_status(self, message: str) -> None:
+        self._status_lbl.setText(message)
+
+    def _on_log_entry(self, level: str, message: str) -> None:
+        if level in ("WARNING", "ERROR"):
+            self._show_status(f"[{level}] {message}")
