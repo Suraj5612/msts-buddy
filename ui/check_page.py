@@ -1,26 +1,248 @@
 from __future__ import annotations
 from pathlib import Path
 
-from PySide6.QtCore import Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QHBoxLayout, QLabel,
-    QPushButton, QTextEdit, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QPushButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget, QFrame,
 )
 
 from ui import theme
 from ui.widgets import ProgressPanel, SectionTitle, Separator, Worker
+from core.activity_checker import CheckStatus, DependencyReport, TrainDependency
 
+
+# ── Colour / mark helpers ─────────────────────────────────────────────────────
+
+_COLOR = {
+    CheckStatus.PASSED:  theme.SUCCESS,
+    CheckStatus.WARNING: theme.WARNING,
+    CheckStatus.FAILED:  theme.ERROR,
+}
+_MARK = {
+    CheckStatus.PASSED:  "✓",
+    CheckStatus.WARNING: "⚠",
+    CheckStatus.FAILED:  "✗",
+}
+
+
+def _badge(status: CheckStatus) -> str:
+    return f"{_MARK[status]}  {status.value}"
+
+
+# ── Summary bar ───────────────────────────────────────────────────────────────
+
+class SummaryBar(QFrame):
+    """Three stat chips: passed / warnings / failed."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet(f"background:{theme.SURFACE}; border:1px solid {theme.BORDER}; border-radius:8px;")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(20, 10, 20, 10)
+        row.setSpacing(32)
+
+        self._overall = self._make_chip("Overall", theme.TEXT_MUTED)
+        self._passed  = self._make_chip("Passed",  theme.SUCCESS)
+        self._warning = self._make_chip("Warnings", theme.WARNING)
+        self._failed  = self._make_chip("Failed",  theme.ERROR)
+
+        for chip in (self._overall, self._passed, self._warning, self._failed):
+            row.addWidget(chip)
+        row.addStretch()
+
+    @staticmethod
+    def _make_chip(label: str, color: str) -> QLabel:
+        w = QLabel(f"<span style='color:{color};font-size:20px;font-weight:700;'>—</span>"
+                   f"<br><span style='color:{theme.TEXT_MUTED};font-size:11px;"
+                   f"text-transform:uppercase;letter-spacing:1px;'>{label}</span>")
+        w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w.setTextFormat(Qt.TextFormat.RichText)
+        return w
+
+    def _set(self, widget: QLabel, value: str, color: str, label: str) -> None:
+        widget.setText(
+            f"<span style='color:{color};font-size:20px;font-weight:700;'>{value}</span>"
+            f"<br><span style='color:{theme.TEXT_MUTED};font-size:11px;"
+            f"text-transform:uppercase;letter-spacing:1px;'>{label}</span>"
+        )
+
+    def update_report(self, report: DependencyReport) -> None:
+        c = report.counts()
+        ov = report.overall
+        self._set(self._overall, ov.value,     _COLOR[ov],             "Overall")
+        self._set(self._passed,  str(c["Passed"]),  theme.SUCCESS,  "Passed")
+        self._set(self._warning, str(c["Warning"]), theme.WARNING,  "Warnings")
+        self._set(self._failed,  str(c["Failed"]),  theme.ERROR,    "Failed")
+
+    def reset(self) -> None:
+        for chip, lbl in (
+            (self._overall, "Overall"),
+            (self._passed,  "Passed"),
+            (self._warning, "Warnings"),
+            (self._failed,  "Failed"),
+        ):
+            self._set(chip, "—", theme.TEXT_MUTED, lbl)
+
+
+# ── Tree builder ──────────────────────────────────────────────────────────────
+
+def _col(item: QTreeWidgetItem, col: int, text: str, color: str | None = None) -> None:
+    item.setText(col, text)
+    if color:
+        item.setForeground(col, QColor(color))
+
+
+def _make_section(label: str) -> QTreeWidgetItem:
+    """Bold top-level section header row."""
+    row = QTreeWidgetItem([label, "", "", ""])
+    font = QFont()
+    font.setBold(True)
+    row.setFont(0, font)
+    row.setForeground(0, QColor(theme.TEXT))
+    row.setBackground(0, QColor(theme.SURFACE2))
+    row.setBackground(1, QColor(theme.SURFACE2))
+    row.setBackground(2, QColor(theme.SURFACE2))
+    row.setBackground(3, QColor(theme.SURFACE2))
+    return row
+
+
+def _add_train_rows(parent: QTreeWidget | QTreeWidgetItem, t: TrainDependency) -> QTreeWidgetItem:
+    """Add one train's full dependency chain as tree rows. Returns the train root."""
+    svc = t.service
+    train_row = QTreeWidgetItem()
+    _col(train_row, 0, t.label)
+    _col(train_row, 1, _badge(t.status), _COLOR[t.status])
+    train_row.setFont(0, _bold_font())
+
+    if isinstance(parent, QTreeWidget):
+        parent.addTopLevelItem(train_row)
+    else:
+        parent.addChild(train_row)
+
+    # Service row
+    svc_row = QTreeWidgetItem()
+    _col(svc_row, 0, "  Service")
+    _col(svc_row, 1, _badge(svc.status), _COLOR[svc.status])
+    _col(svc_row, 2, svc.filename)
+    _col(svc_row, 3,
+         "" if svc.found else "Service file not found in SERVICES folder",
+         theme.ERROR if not svc.found else None)
+    train_row.addChild(svc_row)
+
+    # Consist row
+    if svc.consist:
+        con = svc.consist
+        con_row = QTreeWidgetItem()
+        _col(con_row, 0, "  Consist")
+        _col(con_row, 1, _badge(con.status), _COLOR[con.status])
+        _col(con_row, 2, con.filename)
+        _col(con_row, 3,
+             "" if con.found else "Consist not found in TRAINS\\CONSISTS",
+             theme.ERROR if not con.found else None)
+        train_row.addChild(con_row)
+
+        # Stock rows (engines + wagons)
+        if con.found:
+            for s in con.stock:
+                s_row = QTreeWidgetItem()
+                icon = "    ⚙ Engine" if s.kind == "Engine" else "    ▭ Wagon"
+                _col(s_row, 0, icon)
+                _col(s_row, 1, _badge(s.status), _COLOR[s.status])
+                _col(s_row, 2, f"{s.name}  ({s.folder})")
+                _col(s_row, 3,
+                     "" if s.found else f"{s.filename} not found in TRAINSET\\{s.folder}",
+                     theme.ERROR if not s.found else None)
+                con_row.addChild(s_row)
+            con_row.setExpanded(bool(con.missing_stock))
+
+    # Path row
+    if svc.path:
+        p = svc.path
+        path_row = QTreeWidgetItem()
+        _col(path_row, 0, "  Path")
+        _col(path_row, 1, _badge(p.status), _COLOR[p.status])
+        _col(path_row, 2, p.filename)
+        _col(path_row, 3,
+             "" if p.found else "Path not found in ROUTES\\<route>\\PATHS",
+             theme.ERROR if not p.found else None)
+        train_row.addChild(path_row)
+
+    # Expand train row if it has any failures
+    train_row.setExpanded(t.status != CheckStatus.PASSED)
+    return train_row
+
+
+def _bold_font() -> QFont:
+    f = QFont()
+    f.setBold(True)
+    return f
+
+
+def build_dependency_tree(tree: QTreeWidget, report: DependencyReport) -> None:
+    tree.clear()
+
+    # ── Player Train ──────────────────────────────────────────────────────
+    if report.player:
+        sec = _make_section("PLAYER TRAIN")
+        tree.addTopLevelItem(sec)
+        sec.setExpanded(True)
+        _add_train_rows(sec, report.player)
+        sec.child(0).setExpanded(True)
+
+    # ── AI Trains ─────────────────────────────────────────────────────────
+    if report.ai_trains:
+        sec = _make_section(f"AI TRAINS  ({len(report.ai_trains)})")
+        tree.addTopLevelItem(sec)
+        has_fail = any(t.status != CheckStatus.PASSED for t in report.ai_trains)
+        sec.setExpanded(has_fail)
+        for t in report.ai_trains:
+            _add_train_rows(sec, t)
+
+    # ── Traffic ───────────────────────────────────────────────────────────
+    if report.traffic:
+        sec = _make_section(f"TRAFFIC  ({len(report.traffic)})")
+        tree.addTopLevelItem(sec)
+        has_fail = any(tr.status != CheckStatus.PASSED for tr in report.traffic)
+        sec.setExpanded(has_fail)
+        for tr in report.traffic:
+            row = QTreeWidgetItem()
+            _col(row, 0, f"  {tr.name}")
+            _col(row, 1, _badge(tr.status), _COLOR[tr.status])
+            _col(row, 2, tr.filename)
+            _col(row, 3,
+                 "" if tr.found else "Traffic file not found in ROUTES\\<route>\\TRAFFIC",
+                 theme.WARNING if not tr.found else None)
+            sec.addChild(row)
+
+    # ── Missing summary ───────────────────────────────────────────────────
+    if report.missing:
+        sec = _make_section(f"MISSING DEPENDENCIES  ({len(report.missing)})")
+        tree.addTopLevelItem(sec)
+        sec.setExpanded(True)
+        for m in report.missing:
+            row = QTreeWidgetItem()
+            _col(row, 0, f"  {m['name']}")
+            _col(row, 1, "✗  Failed", theme.ERROR)
+            _col(row, 2, m["type"].replace("_", " ").title())
+            sec.addChild(row)
+
+
+# ── Check page ────────────────────────────────────────────────────────────────
 
 class CheckPage(QWidget):
     status_message = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._checker = None
+        self._checker      = None
         self._file_service = None
         self._worker: Worker | None = None
+        self._report: DependencyReport | None = None
+        self._act_paths: dict[str, Path] = {}
         self._build_ui()
 
     def set_checker(self, checker) -> None:
@@ -33,23 +255,26 @@ class CheckPage(QWidget):
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 28, 32, 28)
-        root.setSpacing(16)
+        root.setSpacing(14)
 
-        root.addWidget(SectionTitle("Check Activity", "Validate activity dependencies and generate a report"))
+        root.addWidget(SectionTitle(
+            "Check Activity",
+            "Full dependency validation: service → consist → engines/wagons + path"
+        ))
         root.addWidget(Separator())
 
-        # Route + Activity selectors
-        selectors = QHBoxLayout()
-        selectors.setSpacing(12)
+        # ── Selector row ──────────────────────────────────────────────────
+        sel = QHBoxLayout()
+        sel.setSpacing(10)
 
         self._route_cb = QComboBox()
         self._route_cb.setMinimumWidth(200)
-        self._route_cb.setPlaceholderText("Select route...")
+        self._route_cb.setPlaceholderText("Select route…")
         self._route_cb.currentTextChanged.connect(self._on_route_changed)
 
         self._activity_cb = QComboBox()
-        self._activity_cb.setMinimumWidth(260)
-        self._activity_cb.setPlaceholderText("Select activity...")
+        self._activity_cb.setMinimumWidth(280)
+        self._activity_cb.setPlaceholderText("Select activity…")
 
         self._check_btn = QPushButton("Run Check")
         self._check_btn.setObjectName("primary")
@@ -60,30 +285,41 @@ class CheckPage(QWidget):
         self._export_btn.setEnabled(False)
         self._export_btn.clicked.connect(self._export_report)
 
-        selectors.addWidget(QLabel("Route:"))
-        selectors.addWidget(self._route_cb)
-        selectors.addSpacing(8)
-        selectors.addWidget(QLabel("Activity:"))
-        selectors.addWidget(self._activity_cb)
-        selectors.addStretch()
-        selectors.addWidget(self._check_btn)
-        selectors.addWidget(self._export_btn)
-        root.addLayout(selectors)
+        sel.addWidget(QLabel("Route:"))
+        sel.addWidget(self._route_cb)
+        sel.addSpacing(8)
+        sel.addWidget(QLabel("Activity:"))
+        sel.addWidget(self._activity_cb)
+        sel.addStretch()
+        sel.addWidget(self._check_btn)
+        sel.addWidget(self._export_btn)
+        root.addLayout(sel)
 
-        # Progress
+        # ── Progress ──────────────────────────────────────────────────────
         self._progress = ProgressPanel()
         root.addWidget(self._progress)
 
-        # Results tree
-        self._tree = QTreeWidget()
-        self._tree.setHeaderLabels(["Item", "Status", "Detail"])
-        self._tree.setAlternatingRowColors(True)
-        self._tree.setColumnWidth(0, 280)
-        self._tree.setColumnWidth(1, 90)
-        root.addWidget(self._tree)
+        # ── Summary bar ───────────────────────────────────────────────────
+        self._summary = SummaryBar()
+        root.addWidget(self._summary)
 
-        self._report_text: str = ""
-        self._act_paths: dict[str, Path] = {}
+        # ── Dependency tree (table-style) ─────────────────────────────────
+        tree_lbl = QLabel("DEPENDENCY TREE")
+        tree_lbl.setObjectName("section")
+        root.addWidget(tree_lbl)
+
+        self._tree = QTreeWidget()
+        self._tree.setHeaderLabels(["Dependency", "Status", "File", "Detail"])
+        self._tree.setAlternatingRowColors(True)
+        self._tree.setColumnWidth(0, 260)
+        self._tree.setColumnWidth(1, 110)
+        self._tree.setColumnWidth(2, 240)
+        self._tree.setColumnWidth(3, 340)
+        self._tree.setUniformRowHeights(True)
+        self._tree.setIndentation(16)
+        root.addWidget(self._tree, 1)
+
+    # ── Data wiring ───────────────────────────────────────────────────────
 
     def _refresh_routes(self) -> None:
         self._route_cb.clear()
@@ -98,30 +334,26 @@ class CheckPage(QWidget):
             for act in self._file_service.list_activity_files(route_name):
                 self._activity_cb.addItem(act.stem)
                 self._act_paths[act.stem] = act
-        has = self._activity_cb.count() > 0
-        self._check_btn.setEnabled(has)
+        self._check_btn.setEnabled(self._activity_cb.count() > 0)
+
+    # ── Run ───────────────────────────────────────────────────────────────
 
     def _run_check(self) -> None:
-        route = self._route_cb.currentText()
+        route    = self._route_cb.currentText()
         act_stem = self._activity_cb.currentText()
-        if not route or not act_stem or not self._checker:
-            return
         act_path = self._act_paths.get(act_stem)
-        if not act_path:
+        if not route or not act_path or not self._checker:
             return
 
         self._check_btn.setEnabled(False)
         self._export_btn.setEnabled(False)
         self._tree.clear()
+        self._summary.reset()
         self._progress.reset()
+        self._report = None
 
         def do_check(progress=None):
-            if progress:
-                progress(10, f"Checking {act_stem}...")
-            report = self._checker.check(route, act_path)
-            if progress:
-                progress(100, f"Check complete: {report.overall.value}")
-            return report
+            return self._checker.check(route, act_path, progress)
 
         self._worker = Worker(do_check)
         self._worker.progress.connect(self._progress.update)
@@ -129,54 +361,21 @@ class CheckPage(QWidget):
         self._worker.error.connect(self._on_error)
         self._worker.start()
 
-    def _on_done(self, report) -> None:
+    def _on_done(self, report: DependencyReport) -> None:
         self._check_btn.setEnabled(True)
         self._export_btn.setEnabled(True)
-        self._report_text = report.to_text()
+        self._report = report
 
-        status_color = {
-            "Passed": theme.SUCCESS,
-            "Warning": theme.WARNING,
-            "Failed": theme.ERROR,
-        }
-        status_mark = {"Passed": "✓", "Warning": "⚠", "Failed": "✗"}
+        self._summary.update_report(report)
+        build_dependency_tree(self._tree, report)
 
-        # Group by category preserving insertion order
-        categories: dict[str, list] = {}
-        for item in report.items:
-            categories.setdefault(item.category, []).append(item)
-
-        for cat, items in categories.items():
-            # Category header — show worst status badge
-            worst = max(
-                (i.status for i in items),
-                key=lambda s: {"Passed": 0, "Warning": 1, "Failed": 2}[s.value],
-            )
-            cat_color = status_color[worst.value]
-            cat_label = f"{cat}  ({len(items)} items)"
-            cat_item = QTreeWidgetItem([cat_label, f"{status_mark[worst.value]} {worst.value}", ""])
-            cat_item.setForeground(0, QColor(theme.TEXT))
-            cat_item.setForeground(1, QColor(cat_color))
-            self._tree.addTopLevelItem(cat_item)
-
-            for ci in items:
-                color = status_color.get(ci.status.value, theme.TEXT)
-                mark = status_mark.get(ci.status.value, "?")
-                child = QTreeWidgetItem([ci.name, f"{mark} {ci.status.value}", ci.detail])
-                child.setForeground(1, QColor(color))
-                cat_item.addChild(child)
-
-            # Auto-expand categories that have failures or warnings
-            cat_item.setExpanded(worst.value != "Passed")
-
-        c = report.counts
-        overall = report.overall.value
-        summary = (
-            f"Overall: {overall}  —  "
-            f"{c['Passed']} passed, {c['Warning']} warnings, {c['Failed']} failed"
+        c = report.counts()
+        msg = (
+            f"{report.overall.value} — "
+            f"{c['Passed']} ok, {c['Warning']} warnings, {c['Failed']} failed"
         )
-        self._progress.update(100, summary)
-        self.status_message.emit(f"Check: {overall} ({c['Failed']} failed, {c['Warning']} warnings)")
+        self._progress.update(100, msg)
+        self.status_message.emit(f"Check: {msg}")
 
     def _on_error(self, msg: str) -> None:
         self._check_btn.setEnabled(True)
@@ -184,9 +383,11 @@ class CheckPage(QWidget):
         self.status_message.emit(f"Error: {msg}")
 
     def _export_report(self) -> None:
-        if not self._report_text:
+        if not self._report:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Report", "activity_report.txt", "Text (*.txt)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Report", "activity_report.txt", "Text Files (*.txt)"
+        )
         if path:
-            Path(path).write_text(self._report_text, encoding="utf-8")
-            self.status_message.emit(f"Report saved to {path}")
+            Path(path).write_text(self._report.to_text(), encoding="utf-8")
+            self.status_message.emit(f"Report saved: {path}")
