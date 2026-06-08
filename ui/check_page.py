@@ -115,13 +115,16 @@ class CheckPage(QWidget):
         self._tree.clear()
         self._progress.reset()
 
-        def do_check(progress_cb):
-            progress_cb(10, f"Checking {act_stem}...")
+        def do_check(progress=None):
+            if progress:
+                progress(10, f"Checking {act_stem}...")
             report = self._checker.check(route, act_path)
-            progress_cb(100, f"Check complete: {report.overall.value}")
+            if progress:
+                progress(100, f"Check complete: {report.overall.value}")
             return report
 
-        self._worker = Worker(do_check, self._progress.update)
+        self._worker = Worker(do_check)
+        self._worker.progress.connect(self._progress.update)
         self._worker.finished.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()

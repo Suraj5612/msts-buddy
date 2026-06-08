@@ -83,7 +83,8 @@ class ReplacePage(QWidget):
         if self._file_service:
             self._consist_names = self._file_service.get_consist_names()
 
-        self._worker = Worker(self._replacer.find_broken_activities, self._progress.update)
+        self._worker = Worker(self._replacer.find_broken_activities)
+        self._worker.progress.connect(self._progress.update)
         self._worker.finished.connect(self._on_scan_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()
@@ -146,7 +147,8 @@ class ReplacePage(QWidget):
         self._scan_btn.setEnabled(False)
         self._progress.reset()
 
-        self._worker = Worker(self._replacer.replace, replacements, self._progress.update)
+        self._worker = Worker(self._replacer.replace, replacements)
+        self._worker.progress.connect(self._progress.update)
         self._worker.finished.connect(self._on_replace_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()

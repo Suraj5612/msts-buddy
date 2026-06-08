@@ -132,10 +132,11 @@ class PackagePage(QWidget):
 
         out_dir = self._get_output_dir()
 
-        def do_package(progress_cb):
-            return self._packager.package(route, act_path, out_dir, progress_cb)
+        def do_package(progress=None):
+            return self._packager.package(route, act_path, out_dir, progress)
 
-        self._worker = Worker(do_package, self._progress.update)
+        self._worker = Worker(do_package)
+        self._worker.progress.connect(self._progress.update)
         self._worker.finished.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()

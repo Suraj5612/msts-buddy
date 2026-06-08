@@ -130,10 +130,11 @@ class DeletePage(QWidget):
         self._delete_btn.setEnabled(False)
         self._progress.reset()
 
-        def do_delete(progress_cb):
-            return self._deleter.delete(route, act_stem, backup, progress_cb)
+        def do_delete(progress=None):
+            return self._deleter.delete(route, act_stem, backup, progress)
 
-        self._worker = Worker(do_delete, self._progress.update)
+        self._worker = Worker(do_delete)
+        self._worker.progress.connect(self._progress.update)
         self._worker.finished.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()

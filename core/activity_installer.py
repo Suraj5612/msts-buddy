@@ -124,8 +124,14 @@ class ActivityInstaller:
             with zipfile.ZipFile(archive) as zf:
                 zf.extractall(dest)
         elif ext == ".rar":
-            with rarfile.RarFile(archive) as rf:
-                rf.extractall(dest)
+            try:
+                with rarfile.RarFile(archive) as rf:
+                    rf.extractall(dest)
+            except rarfile.RarCannotExec:
+                raise RuntimeError(
+                    "Cannot extract RAR archive: UnRAR backend not available. "
+                    "Run: pip install unrar-cffi"
+                )
         elif ext == ".7z":
             with py7zr.SevenZipFile(archive, mode="r") as sz:
                 sz.extractall(dest)

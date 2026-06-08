@@ -149,7 +149,7 @@ class Worker(QThread):
 
     def run(self) -> None:
         try:
-            result = self._func(*self._args, **self._kwargs)
+            result = self._func(*self._args, progress=self.progress.emit, **self._kwargs)
             self.finished.emit(result)
         except Exception as e:
             self.error.emit(str(e))

@@ -153,10 +153,11 @@ class InstallPage(QWidget):
         self._results.clear()
         self._progress.reset()
 
-        def do_install(progress_cb):
-            return self._installer.install(self._archive_path, progress_cb)
+        def do_install(progress=None):
+            return self._installer.install(self._archive_path, progress)
 
-        self._worker = Worker(do_install, self._progress.update)
+        self._worker = Worker(do_install)
+        self._worker.progress.connect(self._progress.update)
         self._worker.finished.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()
