@@ -1,14 +1,16 @@
 from __future__ import annotations
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QGridLayout, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QVBoxLayout, QWidget,
+    QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
 )
 from ui import theme
 from ui.widgets import InfoBar, SectionTitle, Separator, StatCard
 
 
 class DashboardPage(QWidget):
+    refresh_requested = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._build_ui()
@@ -18,7 +20,16 @@ class DashboardPage(QWidget):
         root.setContentsMargins(32, 28, 32, 28)
         root.setSpacing(20)
 
-        root.addWidget(SectionTitle("Dashboard", "Overview of your MSTS installation"))
+        # Header row with title + refresh button
+        header_row = QHBoxLayout()
+        header_row.addWidget(SectionTitle("Dashboard", "Overview of your MSTS installation"), 1)
+        self._refresh_btn = QPushButton("Refresh")
+        self._refresh_btn.setFixedWidth(90)
+        self._refresh_btn.setToolTip("Reload routes, activities, and counts from disk")
+        self._refresh_btn.clicked.connect(self.refresh_requested)
+        header_row.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        root.addLayout(header_row)
+
         root.addWidget(Separator())
 
         # Stats grid

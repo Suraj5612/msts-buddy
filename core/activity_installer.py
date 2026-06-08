@@ -1,4 +1,6 @@
 from __future__ import annotations
+import os
+import platform
 import shutil
 import tempfile
 import zipfile
@@ -12,6 +14,33 @@ import rarfile
 from services.file_service import FileService
 from services.backup_service import BackupService
 from services.logger_service import LoggerService
+
+
+def _configure_rar_tool() -> None:
+    """Try to find UnRAR on Windows in common WinRAR install paths."""
+    if platform.system() != "Windows":
+        return
+    candidates = [
+        r"C:\Program Files\WinRAR\UnRAR.exe",
+        r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+        r"C:\Program Files\WinRAR\Rar.exe",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            rarfile.UNRAR_TOOL = path
+            return
+
+
+_configure_rar_tool()
+
+# Folder names in archives that map to route sub-folders
+_ARCHIVE_FOLDER_MAP = {
+    "ACTIVITIES": "activities",
+    "SERVICES": "services",
+    "PATHS": "paths",
+    "TRAFFIC": "traffic",
+    "CONSISTS": "consists",
+}
 
 
 @dataclass
@@ -40,7 +69,12 @@ class ActivityInstaller:
         self._backup = backup_service
         self._log = logger
 
-    def install(self, archive_path: str, progress: ProgressCallback | None = None) -> InstallResult:
+    def install(
+        self,
+        archive_path: str,
+        route_name: str = "",
+        progress: ProgressCallback | None = None,
+    ) -> InstallResult:
         path = Path(archive_path)
         result = InstallResult(success=False)
 
@@ -70,23 +104,28 @@ class ActivityInstaller:
 
             _progress(30, f"Found {len(msts_files)} MSTS files")
 
-            # Detect route from any .act file
-            act_files = [f for f in msts_files if f.suffix.lower() == ".act"]
-            route_name = ""
-            if act_files:
-                route_name = self._fs.detect_route_from_activity(act_files[0])
-                if route_name:
-                    _progress(40, f"Detected route: {route_name}")
-                else:
-                    result.errors.append("Could not detect target route from activity file")
-                    result.message = "Could not determine route. Ensure the archive contains a valid .act file."
+            # Auto-detect route from any .act file if not provided
+            if not route_name:
+                act_files = [f for f in msts_files if f.suffix.lower() == ".act"]
+                if act_files:
+                    route_name = self._fs.detect_route_from_activity(act_files[0])
+                    if route_name:
+                        _progress(40, f"Auto-detected route: {route_name}")
+
+            if not route_name:
+                # Check if archive has only .con files — those don't need a route
+                non_con = [f for f in msts_files if f.suffix.lower() != ".con"]
+                if non_con:
+                    result.errors.append("Could not detect target route — select one manually")
+                    result.message = "Could not determine route. Select a route from the dropdown."
                     return result
 
             # Backup existing files that will be overwritten
             _progress(50, "Backing up existing files...")
             files_to_backup: list[Path] = []
             for src in msts_files:
-                target = self._get_target(src, route_name)
+                rel = src.relative_to(tmp)
+                target = self._get_target(src, rel, route_name)
                 if target and target.exists():
                     files_to_backup.append(target)
             if files_to_backup:
@@ -96,7 +135,8 @@ class ActivityInstaller:
             total = len(msts_files)
             for idx, src in enumerate(msts_files):
                 pct = 60 + int(40 * idx / total)
-                target = self._get_target(src, route_name)
+                rel = src.relative_to(tmp)
+                target = self._get_target(src, rel, route_name)
                 if target is None:
                     result.skipped_files.append(src.name)
                     _progress(pct, f"Skipped (unknown target): {src.name}")
@@ -105,7 +145,7 @@ class ActivityInstaller:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, target)
                     result.installed_files.append(str(target))
-                    _progress(pct, f"Installed: {src.name}")
+                    _progress(pct, f"Installed: {src.name} → {target.parent.name}/")
                 except OSError as e:
                     result.errors.append(f"{src.name}: {e}")
 
@@ -129,8 +169,8 @@ class ActivityInstaller:
                     rf.extractall(dest)
             except rarfile.RarCannotExec:
                 raise RuntimeError(
-                    "Cannot extract RAR archive: UnRAR backend not available. "
-                    "Run: pip install unrar-cffi"
+                    "Cannot extract RAR: UnRAR not found. "
+                    "Install WinRAR (it includes UnRAR.exe) or download UnRAR from rarlab.com and add it to PATH."
                 )
         elif ext == ".7z":
             with py7zr.SevenZipFile(archive, mode="r") as sz:
@@ -138,17 +178,41 @@ class ActivityInstaller:
         else:
             raise ValueError(f"Unsupported archive format: {ext}")
 
-    def _get_target(self, src: Path, route_name: str) -> Path | None:
-        ext = src.suffix.lower()
-        if ext == ".con":
+    def _get_target(self, src: Path, rel: Path, route_name: str) -> Path | None:
+        """
+        Determine the MSTS install destination.
+        Priority: archive folder names → file extension.
+        """
+        # Check archive folder structure (parts excluding filename)
+        parts_upper = [p.upper() for p in rel.parts[:-1]]
+
+        if "CONSISTS" in parts_upper:
             return self._fs.consists_dir / src.name
+
         if route_name:
-            folder_map = {
+            folder_getters = {
+                "ACTIVITIES": self._fs.get_activities_dir,
+                "SERVICES": self._fs.get_services_dir,
+                "PATHS": self._fs.get_paths_dir,
+                "TRAFFIC": self._fs.get_traffic_dir,
+            }
+            for folder, getter in folder_getters.items():
+                if folder in parts_upper:
+                    return getter(route_name) / src.name
+
+            # Fallback: use file extension
+            ext = src.suffix.lower()
+            ext_map = {
                 ".act": self._fs.get_activities_dir(route_name),
                 ".srv": self._fs.get_services_dir(route_name),
                 ".pat": self._fs.get_paths_dir(route_name),
                 ".trf": self._fs.get_traffic_dir(route_name),
+                ".con": self._fs.consists_dir,
             }
-            d = folder_map.get(ext)
+            d = ext_map.get(ext)
             return d / src.name if d else None
+
+        # No route — only .con files can be placed
+        if src.suffix.lower() == ".con":
+            return self._fs.consists_dir / src.name
         return None

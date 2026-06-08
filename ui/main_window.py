@@ -89,6 +89,10 @@ class MainWindow(QMainWindow):
     def _wire_services(self) -> None:
         self._rebuild_services()
 
+        # Connect dashboard refresh button
+        dashboard: DashboardPage = self._pages["dashboard"]  # type: ignore
+        dashboard.refresh_requested.connect(self._refresh_all)
+
         # Connect settings signals
         settings_page: SettingsPage = self._pages["settings"]  # type: ignore
         settings_page.set_settings_service(self._settings)
@@ -118,6 +122,7 @@ class MainWindow(QMainWindow):
         install_page: InstallPage = self._pages["install"]  # type: ignore
         installer = ActivityInstaller(self._fs, self._backup_svc, self._logger)
         install_page.set_installer(installer)
+        install_page.set_file_service(self._fs)
 
         check_page: CheckPage = self._pages["check"]  # type: ignore
         checker = ActivityChecker(self._fs, self._logger)
@@ -148,6 +153,9 @@ class MainWindow(QMainWindow):
         dashboard.refresh(self._fs, self._backup_svc, configured)
         backup_page: BackupPage = self._pages["backup"]  # type: ignore
         backup_page.refresh()
+        # Re-populate route list in install page
+        install_page: InstallPage = self._pages["install"]  # type: ignore
+        install_page.set_file_service(self._fs)
 
     def _navigate(self, page_id: str) -> None:
         page = self._pages.get(page_id)

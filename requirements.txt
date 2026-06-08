@@ -1,5 +1,4 @@
 pySide6
 pyinstaller
 rarfile
-unrar-cffi
 py7zr
