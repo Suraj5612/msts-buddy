@@ -18,6 +18,7 @@ def _read_msts_file(path: Path) -> str:
 
 
 def _extract_value(text: str, key: str) -> str:
+    """Extract a single-word (no spaces) value: key ( word )"""
     m = re.search(rf'\b{re.escape(key)}\s*\(\s*"?([^")\s]+)"?\s*\)', text, re.IGNORECASE)
     return m.group(1) if m else ""
 
@@ -27,11 +28,25 @@ def _extract_quoted(text: str, key: str) -> str:
     return m.group(1) if m else ""
 
 
+def _extract_inner(text: str, key: str) -> str:
+    """Extract the FULL trimmed content of key ( ... ), supporting multiword unquoted values.
+
+    Examples handled:
+        PathID ( 12901 Gujarat Mail )          → "12901 Gujarat Mail"
+        Train_Config ( 12901_Gujarat_Mail )    → "12901_Gujarat_Mail"
+        Name (\\n    Some Name\\n)             → "Some Name"
+    """
+    content = _extract_block(text, key)
+    return content.strip() if content else ""
+
+
 def _extract_name(text: str) -> str:
-    result = _extract_quoted(text, "Name")
-    if not result:
-        result = _extract_value(text, "Name")
-    return result
+    """Try quoted Name, then multiword inner Name, then single-word Name."""
+    return (
+        _extract_quoted(text, "Name")
+        or _extract_inner(text, "Name")
+        or _extract_value(text, "Name")
+    )
 
 
 def _extract_block(text: str, keyword: str) -> str:
@@ -260,9 +275,11 @@ class FileService:
 
     def parse_service(self, file_path: Path) -> dict:
         text = _read_msts_file(file_path)
-        name = _extract_name(text) or file_path.stem
-        consist = _extract_value(text, "Train_Config")
-        path_id = _extract_value(text, "PathID")
+        # Try to get data from the Tr_Service_Definition block; fall back to full text
+        svc_block = _extract_block(text, "Tr_Service_Definition") or text
+        name    = _extract_name(svc_block) or file_path.stem
+        consist = _extract_inner(svc_block, "Train_Config")
+        path_id = _extract_inner(svc_block, "PathID")
         return {"name": name, "consist": consist, "path_id": path_id, "file_path": file_path}
 
     def parse_consist(self, file_path: Path) -> Consist:

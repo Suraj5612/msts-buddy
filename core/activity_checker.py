@@ -255,51 +255,96 @@ class DependencyReport:
 # ── Parsers ───────────────────────────────────────────────────────────────────
 
 class ActivityParser:
-    """Step 1 — parse .act file for service names (idea.txt §Step 1)."""
+    """
+    Step 1 — parse .act file for service names (idea.txt §Step 1).
+
+    Player service is in Player_Service_Definition.  Two formats seen in the wild:
+
+        Format A — Serial block:
+            Player_Service_Definition (
+                Serial ( 0
+                    Service_Name ( 12908 Maharashtra Sampark Kranti Express )
+                )
+            )
+
+        Format B — Service_Definition block:
+            Player_Service_Definition (
+                Service_Definition (
+                    Name ( 12908 Maharashtra Sampark Kranti Express )
+                )
+            )
+
+    AI / traffic services are in Traffic_Definition:
+
+        Traffic_Definition (
+            Service_Definition ( Name ( 12901 Gujarat Mail ) )
+            Service_Definition ( 12298 Pune - Ahmedabad Duronto Express )
+        )
+
+    Each Service_Definition entry maps to SERVICES/<name>.srv  (idea.txt §Step 2).
+    """
 
     def parse(self, act_path: Path) -> dict:
         text = _read_msts_file(act_path)
 
-        header = _extract_block(text, "Tr_Activity_Header")
+        # Activity name from header
+        header   = _extract_block(text, "Tr_Activity_Header")
         act_name = _extract_name(header or text) or act_path.stem
 
-        # Player service name + inline fallback data
-        ps_block = _extract_block(text, "Player_Service_Definition")
-        player_service  = _extract_name(ps_block) if ps_block else ""
-        player_consist  = _extract_value(ps_block, "Train_Config") if ps_block else ""
-        player_path     = _extract_value(ps_block, "PathID") if ps_block else ""
+        # ── Player service name ───────────────────────────────────────────
+        ps_block       = _extract_block(text, "Player_Service_Definition")
+        player_service = ""
+        if ps_block:
+            # Format A: Serial ( … Service_Name ( name ) … )
+            serial_block = _extract_block(ps_block, "Serial")
+            if serial_block:
+                player_service = _extract_inner(serial_block, "Service_Name")
 
-        # AI service names + inline fallback data
+            # Format B: Service_Definition ( Name ( name ) )
+            if not player_service:
+                svc_def_block = _extract_block(ps_block, "Service_Definition")
+                if svc_def_block:
+                    player_service = _extract_name(svc_def_block)
+
+            # Fallback: any Name directly in the block
+            if not player_service:
+                player_service = _extract_name(ps_block)
+
+        # Inline Train_Config / PathID as fallback when .srv not found
+        player_consist = _extract_inner(ps_block, "Train_Config") if ps_block else ""
+        player_path    = _extract_inner(ps_block, "PathID")       if ps_block else ""
+
+        # ── Traffic / AI services  (idea.txt: each → .srv file) ──────────
+        traffic_services: list[str] = []
+        trf_block = _extract_block(text, "Traffic_Definition")
+        if trf_block:
+            for svc_blk in _extract_all_blocks(trf_block, "Service_Definition"):
+                # Try Name ( ... ) first, then treat whole block as the name
+                name = _extract_name(svc_blk)
+                if not name:
+                    # Direct value: Service_Definition ( 12901 Gujarat Mail )
+                    name = svc_blk.strip()
+                if name:
+                    traffic_services.append(name)
+
+        # ── Inline AI trains (AI_Activity, some MSTS versions) ───────────
         ai_services: list[dict] = []
         ai_block = _extract_block(text, "AI_Activity")
         if ai_block:
             for blk in _extract_all_blocks(ai_block, "AI_Service_Definition"):
                 ai_services.append({
-                    "name":    _extract_name(blk) or "(unnamed)",
-                    "consist": _extract_value(blk, "Train_Config"),
-                    "path":    _extract_value(blk, "PathID"),
+                    "name":    _extract_name(blk) or "(unnamed AI)",
+                    "consist": _extract_inner(blk, "Train_Config"),
+                    "path":    _extract_inner(blk, "PathID"),
                 })
 
-        # Traffic file references
-        import re as _re
-        traffic_names: list[str] = []
-        trf_block = _extract_block(text, "Traffic_Definition")
-        if trf_block:
-            traffic_names = _re.findall(
-                r'\bTr_Svc_Item\s*\(\s*"([^"]+)"', trf_block, _re.IGNORECASE
-            )
-            if not traffic_names:
-                traffic_names = _re.findall(
-                    r'\bService_Definition\s*\(\s*"?([^")\s]+)"?\s*\)', trf_block, _re.IGNORECASE
-                )
-
         return {
-            "activity_name":   act_name,
-            "player_service":  player_service,
-            "player_consist":  player_consist,
-            "player_path":     player_path,
-            "ai_services":     ai_services,
-            "traffic_names":   list(dict.fromkeys(traffic_names)),
+            "activity_name":    act_name,
+            "player_service":   player_service,
+            "player_consist":   player_consist,
+            "player_path":      player_path,
+            "traffic_services": list(dict.fromkeys(traffic_services)),
+            "ai_services":      ai_services,
         }
 
 
@@ -407,11 +452,12 @@ class DependencyResolver:
             self._log.info(msg)
 
         _prog(5, f"Parsing activity file: {act_path.name}")
-        parsed = ActivityParser().parse(act_path)
-        act_name  = parsed["activity_name"]
+        parsed     = ActivityParser().parse(act_path)
+        act_name   = parsed["activity_name"]
         missing: list[dict] = []
 
-        _prog(15, "Resolving player train dependencies...")
+        # ── Player train ──────────────────────────────────────────────────
+        _prog(15, f"Resolving player service: {parsed['player_service'] or '(unknown)'}")
         player = self._resolve_train(
             label="Player Train",
             service_name=parsed["player_service"],
@@ -420,13 +466,26 @@ class DependencyResolver:
             missing=missing,
         )
 
+        # ── Traffic / AI trains (Traffic_Definition → .srv per idea.txt) ─
         ai_trains: list[TrainDependency] = []
-        ai_list = parsed["ai_services"]
-        total_ai = len(ai_list)
-        for idx, ai in enumerate(ai_list):
-            pct = 20 + int(50 * idx / max(total_ai, 1))
-            label = f"AI Train {idx + 1} — {ai['name']}"
+        traffic_list = parsed["traffic_services"]
+        total = len(traffic_list)
+        for idx, svc_name in enumerate(traffic_list):
+            pct   = 20 + int(55 * idx / max(total, 1))
+            label = f"AI Train {idx + 1} — {svc_name}"
             _prog(pct, f"Resolving {label}...")
+            ai_trains.append(self._resolve_train(
+                label=label,
+                service_name=svc_name,
+                inline_consist="",
+                inline_path="",
+                missing=missing,
+            ))
+
+        # ── Inline AI trains (AI_Activity block, other MSTS versions) ────
+        for idx, ai in enumerate(parsed["ai_services"], len(ai_trains) + 1):
+            label = f"AI Train {idx} — {ai['name']}"
+            _prog(80, f"Resolving {label}...")
             ai_trains.append(self._resolve_train(
                 label=label,
                 service_name=ai["name"],
@@ -435,22 +494,12 @@ class DependencyResolver:
                 missing=missing,
             ))
 
-        _prog(75, "Checking traffic files...")
-        traffic: list[TrafficDependency] = []
-        for trf_name in parsed["traffic_names"]:
-            trf_path = self._fs.find_traffic_file(self._route, trf_name)
-            if not trf_path:
-                missing.append({"type": "missing_traffic", "name": trf_name})
-            traffic.append(TrafficDependency(
-                name=trf_name, trf_path=trf_path, found=trf_path is not None,
-            ))
-
         report = DependencyReport(
             activity_name=act_name,
             route_name=self._route,
             player=player,
             ai_trains=ai_trains,
-            traffic=traffic,
+            traffic=[],   # traffic is folded into ai_trains above
             missing=missing,
         )
         c = report.counts()
@@ -467,19 +516,27 @@ class DependencyResolver:
         inline_path: str,
         missing: list[dict],
     ) -> TrainDependency:
-        # Try to find .srv file
-        srv_path = self._svc_p.find(service_name) if service_name else None
+        # Try to find .srv file (idea.txt Step 2)
+        srv_path  = self._svc_p.find(service_name) if service_name else None
         srv_found = srv_path is not None
 
         if srv_found:
             srv_consist, srv_path_id = self._svc_p.parse(service_name)
+            log.info("Service resolved: %s → consist=%s  path=%s", service_name, srv_consist, srv_path_id)
         else:
-            # Fall back to inline data from .act
+            # Fall back to inline data embedded in .act (player train only)
             srv_consist = inline_consist
             srv_path_id = inline_path
             if service_name:
                 missing.append({"type": "missing_service", "name": service_name})
-                log.warning("Missing service: %s", service_name)
+                log.warning("Missing service file: %s.srv", service_name)
+            if not srv_consist and not srv_path_id:
+                # Completely unresolvable
+                svc_info = ServiceInfo(
+                    name=service_name or "(unknown)",
+                    srv_path=None, found=False,
+                )
+                return TrainDependency(label=label, service=svc_info)
 
         # Resolve consist
         consist: ConsistInfo | None = None
