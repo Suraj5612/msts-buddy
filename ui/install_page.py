@@ -106,7 +106,7 @@ class InstallPage(QWidget):
         # Route selector
         route_row = QHBoxLayout()
         route_lbl = QLabel("Target Route:")
-        route_lbl.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 13px;")
+        route_lbl.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 13px;")
         route_lbl.setFixedWidth(110)
         self._route_combo = QComboBox()
         self._route_combo.setMinimumWidth(280)
