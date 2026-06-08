@@ -1,0 +1,4 @@
+pySide6
+pyinstaller
+rarfile
+py7zr
