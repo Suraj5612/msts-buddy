@@ -16,6 +16,7 @@ from core.activity_checker import ActivityChecker
 from core.activity_packager import ActivityPackager
 from core.consist_replacer import ConsistReplacer
 from core.activity_deleter import ActivityDeleter
+from core.stock_fixer import StockFixer
 
 from ui.sidebar import Sidebar
 from ui.dashboard_page import DashboardPage
@@ -127,8 +128,10 @@ class MainWindow(QMainWindow):
 
         check_page: CheckPage = self._pages["check"]  # type: ignore
         checker = ActivityChecker(self._fs, self._logger)
+        stock_fixer = StockFixer(self._fs, self._backup_svc, self._logger)
         check_page.set_checker(checker)
         check_page.set_file_service(self._fs)
+        check_page.set_stock_fixer(stock_fixer)
 
         package_page: PackagePage = self._pages["package"]  # type: ignore
         packager = ActivityPackager(self._fs, self._logger)

@@ -197,6 +197,28 @@ class FileService:
     def list_consist_files(self) -> list[Path]:
         return sorted(self.consists_dir.glob("*.con")) if self.consists_dir.exists() else []
 
+    def list_all_engines(self) -> list[tuple[str, str]]:
+        """Return (name, folder) for every .eng file in TRAINSET, sorted by name."""
+        result: list[tuple[str, str]] = []
+        if not self.trainset_dir.exists():
+            return result
+        for folder in sorted(self.trainset_dir.iterdir()):
+            if folder.is_dir():
+                for f in sorted(folder.glob("*.eng")):
+                    result.append((f.stem, folder.name))
+        return result
+
+    def list_all_wagons(self) -> list[tuple[str, str]]:
+        """Return (name, folder) for every .wag file in TRAINSET, sorted by name."""
+        result: list[tuple[str, str]] = []
+        if not self.trainset_dir.exists():
+            return result
+        for folder in sorted(self.trainset_dir.iterdir()):
+            if folder.is_dir():
+                for f in sorted(folder.glob("*.wag")):
+                    result.append((f.stem, folder.name))
+        return result
+
     def get_consist_names(self) -> list[str]:
         return [f.stem for f in self.list_consist_files()]
 

@@ -3,6 +3,7 @@ from .activity_checker import ActivityChecker, DependencyReport, CheckStatus
 from .activity_packager import ActivityPackager
 from .consist_replacer import ConsistReplacer, BrokenActivity
 from .activity_deleter import ActivityDeleter
+from .stock_fixer import StockFixer, FixResult
 
 __all__ = [
     "ActivityInstaller", "InstallResult",
@@ -10,4 +11,5 @@ __all__ = [
     "ActivityPackager",
     "ConsistReplacer", "BrokenActivity",
     "ActivityDeleter",
+    "StockFixer", "FixResult",
 ]

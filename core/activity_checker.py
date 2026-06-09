@@ -651,7 +651,13 @@ class DependencyResolver:
                 log.warning("Missing consist: %s", srv_consist)
             else:
                 for s in consist.missing_stock:
-                    missing.append({"type": f"missing_{s.kind.lower()}", "name": s.filename})
+                    missing.append({
+                        "type": f"missing_{s.kind.lower()}",
+                        "name": s.filename,
+                        "consist": srv_consist,
+                        "stock_name": s.name,
+                        "stock_folder": s.folder,
+                    })
                     log.warning("Missing %s: %s in %s", s.kind.lower(), s.name, s.folder)
 
         # Resolve path

@@ -4,9 +4,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QLabel,
+    QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QPushButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget, QFrame,
+    QVBoxLayout, QWidget,
 )
 
 from ui import theme
@@ -182,7 +182,7 @@ def _bold_font() -> QFont:
     return f
 
 
-def build_dependency_tree(tree: QTreeWidget, report: DependencyReport) -> None:
+def build_dependency_tree(tree: QTreeWidget, report: DependencyReport, on_fix=None) -> None:
     tree.clear()
 
     # ── Player Train ──────────────────────────────────────────────────────
@@ -228,7 +228,155 @@ def build_dependency_tree(tree: QTreeWidget, report: DependencyReport) -> None:
             _col(row, 0, f"  {m['name']}")
             _col(row, 1, "✗  Failed", theme.ERROR)
             _col(row, 2, m["type"].replace("_", " ").title())
+            consist = m.get("consist", "")
+            _col(row, 3, f"Consist: {consist}" if consist else "", theme.TEXT_MUTED)
             sec.addChild(row)
+            # Fix button for missing engines and wagons only
+            is_stock = m["type"] in ("missing_engine", "missing_wagon")
+            if on_fix and is_stock and consist and m.get("stock_name"):
+                btn = QPushButton("Fix")
+                btn.setFixedSize(54, 22)
+                btn.setObjectName("primary")
+                btn.clicked.connect(lambda checked=False, _m=m: on_fix(_m))
+                tree.setItemWidget(row, 4, btn)
+
+
+# ── Fix Stock Dialog ──────────────────────────────────────────────────────────
+
+class FixStockDialog(QDialog):
+    """Popup to replace a missing engine or wagon reference in one or all consists."""
+
+    def __init__(self, missing_item: dict, file_service, stock_fixer, parent=None) -> None:
+        super().__init__(parent)
+        self._item   = missing_item
+        self._fs     = file_service
+        self._fixer  = stock_fixer
+        self._kind   = "engine" if missing_item["type"] == "missing_engine" else "wagon"
+
+        self.setWindowTitle("Fix Missing Stock")
+        self.setMinimumWidth(500)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        # ── Info card ─────────────────────────────────────────────────────
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background:{theme.SURFACE}; border:1px solid {theme.BORDER};"
+            f" border-radius:6px; padding:10px; }}"
+        )
+        card_layout = QVBoxLayout(card)
+        card_layout.setSpacing(4)
+
+        missing_lbl = QLabel(
+            f"Missing {self._kind}: "
+            f"<span style='color:{theme.ERROR}; font-weight:600;'>{missing_item['name']}</span>"
+        )
+        missing_lbl.setTextFormat(Qt.TextFormat.RichText)
+
+        consist_lbl = QLabel(
+            f"In consist: "
+            f"<span style='color:{theme.TEXT_MUTED};'>{missing_item['consist']}.con</span>"
+        )
+        consist_lbl.setTextFormat(Qt.TextFormat.RichText)
+
+        card_layout.addWidget(missing_lbl)
+        card_layout.addWidget(consist_lbl)
+        layout.addWidget(card)
+
+        # ── Replacement dropdown ───────────────────────────────────────────
+        layout.addWidget(QLabel(f"Select replacement {self._kind}:"))
+        self._combo = QComboBox()
+        self._combo.setMinimumWidth(460)
+
+        available = (
+            file_service.list_all_engines()
+            if self._kind == "engine"
+            else file_service.list_all_wagons()
+        )
+        for name, folder in available:
+            self._combo.addItem(f"{name}  ({folder})", (name, folder))
+
+        if not available:
+            self._combo.addItem(f"No .{'eng' if self._kind == 'engine' else 'wag'} files found in TRAINSET")
+            self._combo.setEnabled(False)
+
+        layout.addWidget(self._combo)
+
+        # ── Status label ──────────────────────────────────────────────────
+        self._status_lbl = QLabel("")
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(self._status_lbl)
+
+        # ── Buttons ───────────────────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        self._btn_one = QPushButton("Replace in This Consist")
+        self._btn_one.setObjectName("primary")
+        self._btn_all = QPushButton("Replace in All Consists")
+        close_btn = QPushButton("Close")
+
+        self._btn_one.clicked.connect(self._replace_one)
+        self._btn_all.clicked.connect(self._replace_all)
+        close_btn.clicked.connect(self.accept)
+
+        btn_row.addWidget(self._btn_one)
+        btn_row.addWidget(self._btn_all)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        if not available:
+            self._btn_one.setEnabled(False)
+            self._btn_all.setEnabled(False)
+
+    def _selected(self) -> tuple[str, str]:
+        data = self._combo.currentData()
+        return data if data else ("", "")
+
+    def _show_result(self, success: bool, message: str, detail: str = "") -> None:
+        color = theme.SUCCESS if success else theme.ERROR
+        text = f"<span style='color:{color};'>{message}</span>"
+        if detail:
+            text += f"<span style='color:{theme.TEXT_MUTED};'>  {detail}</span>"
+        self._status_lbl.setText(text)
+        if success:
+            self._btn_one.setEnabled(False)
+            self._btn_all.setEnabled(False)
+
+    def _replace_one(self) -> None:
+        new_name, new_folder = self._selected()
+        if not new_name:
+            return
+        result = self._fixer.replace_in_consist(
+            consist_name=self._item["consist"],
+            old_name=self._item["stock_name"],
+            old_folder=self._item["stock_folder"],
+            new_name=new_name,
+            new_folder=new_folder,
+            kind=self._kind,
+        )
+        self._show_result(result.success, result.message)
+
+    def _replace_all(self) -> None:
+        new_name, new_folder = self._selected()
+        if not new_name:
+            return
+        result = self._fixer.replace_in_all_consists(
+            old_name=self._item["stock_name"],
+            old_folder=self._item["stock_folder"],
+            new_name=new_name,
+            new_folder=new_folder,
+            kind=self._kind,
+        )
+        detail = ""
+        if result.updated:
+            names = ", ".join(result.updated[:4])
+            suffix = f" + {len(result.updated) - 4} more" if len(result.updated) > 4 else ""
+            detail = f"({names}{suffix})"
+        self._show_result(result.success, result.message, detail)
 
 
 # ── Check page ────────────────────────────────────────────────────────────────
@@ -240,6 +388,7 @@ class CheckPage(QWidget):
         super().__init__(parent)
         self._checker      = None
         self._file_service = None
+        self._stock_fixer  = None
         self._worker: Worker | None = None
         self._report: DependencyReport | None = None
         self._act_path: Path | None = None
@@ -252,6 +401,9 @@ class CheckPage(QWidget):
     def set_file_service(self, fs) -> None:
         self._file_service = fs
         self._refresh_routes()
+
+    def set_stock_fixer(self, fixer) -> None:
+        self._stock_fixer = fixer
 
     def append_log(self, level: str, message: str) -> None:
         self._log_panel.append_entry(level, message)
@@ -313,13 +465,14 @@ class CheckPage(QWidget):
         root.addWidget(tree_lbl)
 
         self._tree = QTreeWidget()
-        self._tree.setHeaderLabels(["Dependency", "Status", "File", "Detail"])
+        self._tree.setHeaderLabels(["Dependency", "Status", "File", "Consist / Detail", ""])
         self._tree.setAlternatingRowColors(True)
-        self._tree.setColumnWidth(0, 260)
+        self._tree.setColumnWidth(0, 250)
         self._tree.setColumnWidth(1, 110)
-        self._tree.setColumnWidth(2, 240)
-        self._tree.setColumnWidth(3, 340)
-        self._tree.setUniformRowHeights(True)
+        self._tree.setColumnWidth(2, 220)
+        self._tree.setColumnWidth(3, 300)
+        self._tree.setColumnWidth(4, 60)
+        self._tree.setUniformRowHeights(False)
         self._tree.setIndentation(16)
         root.addWidget(self._tree, 1)
 
@@ -392,7 +545,8 @@ class CheckPage(QWidget):
         self._report = report
 
         self._summary.update_report(report)
-        build_dependency_tree(self._tree, report)
+        on_fix = self._open_fix_dialog if (self._stock_fixer and self._file_service) else None
+        build_dependency_tree(self._tree, report, on_fix=on_fix)
 
         c = report.counts()
         msg = (
@@ -406,6 +560,10 @@ class CheckPage(QWidget):
         self._check_btn.setEnabled(True)
         self._progress.update(0, f"Error: {msg}")
         self.status_message.emit(f"Error: {msg}")
+
+    def _open_fix_dialog(self, missing_item: dict) -> None:
+        dlg = FixStockDialog(missing_item, self._file_service, self._stock_fixer, parent=self)
+        dlg.exec()
 
     def _show_raw_block(self) -> None:
         """Dump the raw Player_Service_Definition and Traffic_Definition blocks into the log panel."""
