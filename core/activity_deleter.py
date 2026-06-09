@@ -7,6 +7,7 @@ from typing import Callable
 from services.file_service import FileService, _read_msts_file
 from services.backup_service import BackupService
 from services.logger_service import LoggerService
+from core.activity_checker import DependencyResolver
 
 
 @dataclass
@@ -32,7 +33,7 @@ class ActivityDeleter:
         self._log = logger
 
     def get_activity_files(self, route_name: str, act_stem: str) -> list[Path]:
-        """Return all files associated with an activity (act + srv/pat/trf)."""
+        """Return all files associated with an activity using the full dependency tree."""
         activity_path = self._fs.get_activities_dir(route_name) / f"{act_stem}.act"
         if not activity_path.exists():
             return []
@@ -46,41 +47,28 @@ class ActivityDeleter:
                 files.append(p)
 
         try:
-            activity = self._fs.parse_activity(activity_path)
+            # Use the same dependency resolver as the checker to get the full tree
+            resolver = DependencyResolver(self._fs, route_name, self._log)
+            report = resolver.build_dependency_tree(activity_path)
 
-            # Collect all service names: player + AI services + traffic services
-            all_service_names: list[str] = []
-            if activity.player_service:
-                all_service_names.append(activity.player_service)
-            all_service_names.extend(svc.name for svc in activity.ai_services)
-            all_service_names.extend(activity.traffic_service_names)
+            all_trains = ([report.player] if report.player else []) + report.ai_trains
+            for train in all_trains:
+                svc = train.service
+                _add(svc.srv_path)
+                if svc.consist:
+                    _add(svc.consist.con_path)
+                if svc.path:
+                    _add(svc.path.pat_path)
 
-            for svc_name in dict.fromkeys(all_service_names):
-                srv_path = self._fs.find_service_file(route_name, svc_name)
-                if srv_path:
-                    _add(srv_path)
-                    svc = self._fs.parse_service(srv_path)
-                    path_id = svc.get("path_id", "")
-                    if path_id:
-                        _add(self._fs.find_path_file(route_name, path_id))
-
-            # Player path (directly from Activity — covers cases where service parse differs)
-            if activity.player_path:
-                _add(self._fs.find_path_file(route_name, activity.player_path))
-
-            # Paths referenced directly in AI_Service_Definition blocks
-            for ai_svc in activity.ai_services:
-                if ai_svc.path_id:
-                    _add(self._fs.find_path_file(route_name, ai_svc.path_id))
-
-            # Traffic file (.trf): leading quoted name in Traffic_Definition ( "name" ... )
+            # Traffic file (.trf): DependencyResolver folds traffic services into ai_trains
+            # but doesn't store the .trf path itself — extract it from the .act directly
             text = _read_msts_file(activity_path)
             trf_match = re.search(r'\bTraffic_Definition\s*\(\s*"([^"]+)"', text, re.IGNORECASE)
             if trf_match:
                 _add(self._fs.find_traffic_file(route_name, trf_match.group(1).strip()))
 
         except Exception as e:
-            self._log.warning(f"Could not parse activity for full dependency list: {e}")
+            self._log.warning(f"Could not resolve full dependency tree: {e}")
 
         return files
 
