@@ -126,3 +126,16 @@ class BackupService:
             return True, "Backup deleted"
         except OSError as e:
             return False, str(e)
+
+    def delete_all_backups(self) -> tuple[bool, str]:
+        errors: list[str] = []
+        deleted = 0
+        for info in self.list_backups():
+            success, msg = self.delete_backup(info.backup_id)
+            if success:
+                deleted += 1
+            else:
+                errors.append(f"{info.backup_id}: {msg}")
+        if errors:
+            return False, f"Deleted {deleted} backup(s). Errors: {'; '.join(errors)}"
+        return True, f"Deleted {deleted} backup(s)"

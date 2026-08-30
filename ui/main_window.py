@@ -1,5 +1,4 @@
 from __future__ import annotations
-from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -11,6 +10,7 @@ from services.settings_service import SettingsService
 from services.logger_service import LoggerService
 from services.file_service import FileService
 from services.backup_service import BackupService
+from services.app_paths import app_root
 from core.activity_installer import ActivityInstaller
 from core.activity_checker import ActivityChecker
 from core.activity_packager import ActivityPackager
@@ -21,11 +21,11 @@ from core.stock_fixer import StockFixer
 from ui.sidebar import Sidebar
 from ui.dashboard_page import DashboardPage
 from ui.install_page import InstallPage
-from ui.check_page import CheckPage
+from ui.check_page import CheckPage, MissingDependenciesPage
 from ui.package_page import PackagePage
-from ui.replace_page import ReplacePage
 from ui.delete_page import DeletePage
 from ui.backup_page import BackupPage
+from ui.support_page import SupportPage
 from ui.settings_page import SettingsPage
 from ui import theme
 
@@ -71,10 +71,11 @@ class MainWindow(QMainWindow):
             ("dashboard", DashboardPage),
             ("install", InstallPage),
             ("check", CheckPage),
+            ("missing", MissingDependenciesPage),
             ("package", PackagePage),
-            ("replace", ReplacePage),
             ("delete", DeletePage),
             ("backup", BackupPage),
+            ("support", SupportPage),
             ("settings", SettingsPage),
         ]:
             page = PageClass()
@@ -106,11 +107,17 @@ class MainWindow(QMainWindow):
             if hasattr(page, "status_message"):
                 page.status_message.connect(self._show_status)
 
+        # Check Activity → Missing Dependencies page navigation
+        check_page: CheckPage = self._pages["check"]  # type: ignore
+        missing_page: MissingDependenciesPage = self._pages["missing"]  # type: ignore
+        check_page.show_missing_requested.connect(self._on_show_missing)
+        missing_page.back_requested.connect(lambda: self._navigate("check"))
+
     def _rebuild_services(self) -> None:
         if self._settings.is_configured():
             root = self._settings.get_msts_root()
             self._fs = FileService(root)
-            backups_dir = Path(__file__).parent.parent / "backups"
+            backups_dir = app_root() / "backups"
             self._backup_svc = BackupService(backups_dir)
             self._wire_core()
         else:
@@ -131,17 +138,19 @@ class MainWindow(QMainWindow):
         stock_fixer = StockFixer(self._fs, self._backup_svc, self._logger)
         check_page.set_checker(checker)
         check_page.set_file_service(self._fs)
-        check_page.set_stock_fixer(stock_fixer)
+
+        replacer = ConsistReplacer(self._fs, self._backup_svc, self._logger)
+
+        missing_page: MissingDependenciesPage = self._pages["missing"]  # type: ignore
+        missing_page.set_file_service(self._fs)
+        missing_page.set_stock_fixer(stock_fixer)
+        missing_page.set_replacer(replacer)
+        missing_page.set_checker(checker)
 
         package_page: PackagePage = self._pages["package"]  # type: ignore
         packager = ActivityPackager(self._fs, self._logger)
         package_page.set_packager(packager)
         package_page.set_file_service(self._fs)
-
-        replace_page: ReplacePage = self._pages["replace"]  # type: ignore
-        replacer = ConsistReplacer(self._fs, self._backup_svc, self._logger)
-        replace_page.set_replacer(replacer)
-        replace_page.set_file_service(self._fs)
 
         delete_page: DeletePage = self._pages["delete"]  # type: ignore
         deleter = ActivityDeleter(self._fs, self._backup_svc, self._logger)
@@ -166,6 +175,11 @@ class MainWindow(QMainWindow):
         if page:
             self._stack.setCurrentWidget(page)
         self._sidebar.set_active(page_id)
+
+    def _on_show_missing(self, report, act_path) -> None:
+        missing_page: MissingDependenciesPage = self._pages["missing"]  # type: ignore
+        missing_page.show_report(report, act_path)
+        self._navigate("missing")
 
     def _on_settings_saved(self) -> None:
         self._rebuild_services()

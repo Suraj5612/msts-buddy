@@ -8,17 +8,28 @@ from models.consist import Consist, EngineRef, WagonRef
 from models.route import Route
 
 
-def _read_msts_file(path: Path) -> str:
-    """Read an MSTS file, trying UTF-16 first (MSTS binary-text format uses UTF-16 LE with BOM)."""
-    for enc in ("utf-16", "utf-8-sig", "windows-1252", "latin-1"):
+_MSTS_ENCODINGS = ("utf-16", "utf-8-sig", "windows-1252", "latin-1")
+
+
+def _read_msts_file_with_encoding(path: Path) -> tuple[str, str]:
+    """Read an MSTS file, trying UTF-16 first (MSTS binary-text format uses UTF-16 LE
+    with BOM). Returns (text, encoding_used) so a writer can round-trip the same
+    encoding — most MSTS-aware tools (e.g. TSRE) require the original UTF-16 form and
+    will show a file as blank/corrupt if it gets rewritten as UTF-8."""
+    for enc in _MSTS_ENCODINGS:
         try:
             text = path.read_text(encoding=enc)
             # Sanity check: decoded text should not be mostly null/space padding
             if text and text.count("\x00") / max(len(text), 1) < 0.1:
-                return text
+                return text, enc
         except (UnicodeDecodeError, OSError, ValueError):
             continue
-    return ""
+    return "", _MSTS_ENCODINGS[0]
+
+
+def _read_msts_file(path: Path) -> str:
+    """Read an MSTS file, trying UTF-16 first (MSTS binary-text format uses UTF-16 LE with BOM)."""
+    return _read_msts_file_with_encoding(path)[0]
 
 
 def _extract_value(text: str, key: str) -> str:
@@ -49,6 +60,25 @@ def _extract_inner(text: str, key: str) -> str:
     return content.strip() if content else ""
 
 
+_STOCK_TOKEN = r'(?:"([^"]*)"|(\S+))'
+
+
+def _parse_stock_refs(text: str, keyword: str) -> list[tuple[str, str]]:
+    """Match `Keyword ( name folder )` where either token may be a quoted
+    string with spaces (e.g. WagonData ( SomeWagon "BGPro - LHB Coaches" )),
+    which a plain \\S+ match silently drops."""
+    pattern = re.compile(
+        rf'\b{keyword}\s*\(\s*{_STOCK_TOKEN}\s+{_STOCK_TOKEN}\s*\)',
+        re.IGNORECASE,
+    )
+    refs: list[tuple[str, str]] = []
+    for m in pattern.finditer(text):
+        name = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+        folder = (m.group(3) if m.group(3) is not None else m.group(4)).strip()
+        refs.append((name, folder))
+    return refs
+
+
 def _clean_msts_value(value: str) -> str:
     """Normalize a scalar MSTS value while preserving the user's filename text."""
     v = (value or "").strip()
@@ -57,9 +87,20 @@ def _clean_msts_value(value: str) -> str:
     return v
 
 
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|]')
+
+
 def _normalize_msts_name(value: str) -> str:
-    """Case/quote/spacing insensitive key for matching MSTS file stems."""
-    return re.sub(r"\s+", " ", _clean_msts_value(value)).casefold()
+    """Case/quote/spacing/filename-char insensitive key for matching MSTS file stems.
+
+    Route authors often reference paths/consists by their internal Name/PathID text,
+    which can contain characters illegal in Windows filenames (e.g. '/'). When saved to
+    disk, MSTS editors typically substitute '-' for the illegal character, so the actual
+    file stem no longer matches the reference literally. Normalize both sides the same
+    way so e.g. "17419/17021 ..." matches a file named "17419-17021 ....pat".
+    """
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("-", _clean_msts_value(value))
+    return re.sub(r"\s+", " ", cleaned).casefold()
 
 
 def _find_existing_file(directory: Path, filename: str) -> Path | None:
@@ -360,10 +401,8 @@ class FileService:
     def parse_consist(self, file_path: Path) -> Consist:
         text = _read_msts_file(file_path)
         name = _extract_name(text) or file_path.stem
-        engines = [EngineRef(name=n, folder=f) for n, f in
-                   re.findall(r'\bEngineData\s*\(\s*(\S+)\s+(\S+)\s*\)', text, re.IGNORECASE)]
-        wagons = [WagonRef(name=n, folder=f) for n, f in
-                  re.findall(r'\bWagonData\s*\(\s*(\S+)\s+(\S+)\s*\)', text, re.IGNORECASE)]
+        engines = [EngineRef(name=n, folder=f) for n, f in _parse_stock_refs(text, "EngineData")]
+        wagons = [WagonRef(name=n, folder=f) for n, f in _parse_stock_refs(text, "WagonData")]
         return Consist(name=name, file_path=file_path, engines=engines, wagons=wagons)
 
     # ── File type detection (for installer) ──────────────────────────────

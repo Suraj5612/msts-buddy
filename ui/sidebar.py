@@ -11,9 +11,9 @@ NAV_ITEMS = [
     ("install",    "⬇",  "Install Activity"),
     ("check",      "✓",  "Check Activity"),
     ("package",    "📦", "Package Activity"),
-    ("replace",    "⇄",  "Replace Consists"),
     ("delete",     "✕",  "Delete Items"),
     ("backup",     "⟳",  "Backup Manager"),
+    ("support",    "❓", "Support"),
     ("settings",   "⚙",  "Settings"),
 ]
 

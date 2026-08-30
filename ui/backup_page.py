@@ -41,10 +41,15 @@ class BackupPage(QWidget):
         self._delete_btn.setObjectName("danger")
         self._delete_btn.setEnabled(False)
         self._delete_btn.clicked.connect(self._delete)
+        self._delete_all_btn = QPushButton("Delete All")
+        self._delete_all_btn.setObjectName("danger")
+        self._delete_all_btn.setEnabled(False)
+        self._delete_all_btn.clicked.connect(self._delete_all)
         toolbar.addWidget(self._refresh_btn)
         toolbar.addStretch()
         toolbar.addWidget(self._restore_btn)
         toolbar.addWidget(self._delete_btn)
+        toolbar.addWidget(self._delete_all_btn)
         root.addLayout(toolbar)
 
         # Backup list
@@ -75,6 +80,7 @@ class BackupPage(QWidget):
         self._detail.clear()
         self._restore_btn.setEnabled(False)
         self._delete_btn.setEnabled(False)
+        self._delete_all_btn.setEnabled(False)
 
         if not self._backup_service:
             return
@@ -86,6 +92,7 @@ class BackupPage(QWidget):
             )
             self._list.addItem(item)
 
+        self._delete_all_btn.setEnabled(len(self._backups) > 0)
         self.status_message.emit(f"{len(self._backups)} backup(s) found")
 
     def _on_selection(self, row: int) -> None:
@@ -138,3 +145,20 @@ class BackupPage(QWidget):
             self._detail.clear()
         self._log.append_entry("INFO" if success else "ERROR", msg)
         self.status_message.emit(msg)
+
+    def _delete_all(self) -> None:
+        if not self._backup_service or not self._backups:
+            return
+        reply = QMessageBox.question(
+            self, "Confirm Delete All",
+            f"Permanently delete ALL {len(self._backups)} backup(s)?\n\n"
+            "This cannot be undone — these backups are your only safety net for past operations.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        success, msg = self._backup_service.delete_all_backups()
+        self._log.append_entry("INFO" if success else "ERROR", msg)
+        self.status_message.emit(msg)
+        self.refresh()

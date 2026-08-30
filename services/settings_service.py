@@ -3,11 +3,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from services.app_paths import app_root
+
 
 class SettingsService:
     _instance: "SettingsService | None" = None
 
-    CONFIG_PATH = Path(__file__).parent.parent / "config" / "settings.json"
+    CONFIG_PATH = app_root() / "config" / "settings.json"
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}

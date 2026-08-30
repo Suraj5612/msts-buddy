@@ -1,7 +1,8 @@
 from __future__ import annotations
 import logging
-from pathlib import Path
 from PySide6.QtCore import QObject, Signal
+
+from services.app_paths import app_root
 
 
 class _LogSignals(QObject):
@@ -11,7 +12,7 @@ class _LogSignals(QObject):
 class LoggerService:
     _instance: "LoggerService | None" = None
 
-    LOG_DIR = Path(__file__).parent.parent / "logs"
+    LOG_DIR = app_root() / "logs"
 
     def __init__(self) -> None:
         self.signals = _LogSignals()

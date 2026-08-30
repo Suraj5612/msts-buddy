@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QComboBox, QCompleter, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QPushButton, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -30,6 +30,21 @@ _MARK = {
 
 def _badge(status: CheckStatus) -> str:
     return f"{_MARK[status]}  {status.value}"
+
+
+# ── Locomotive traction-type heuristic ────────────────────────────────────────
+# Indian-Railways-style class codes: W{A,C}{P,G,M} = electric, WD{M,P,G,S,A} = diesel.
+_DIESEL_TOKENS   = ("WDM", "WDP", "WDG", "WDS", "WDA")
+_ELECTRIC_TOKENS = ("WAP", "WAG", "WAM", "WCG", "WCM", "WCAM")
+
+
+def _classify_traction(name: str, folder: str) -> str:
+    text = f"{name} {folder}".upper()
+    if any(tok in text for tok in _DIESEL_TOKENS):
+        return "Diesel"
+    if any(tok in text for tok in _ELECTRIC_TOKENS):
+        return "Electric"
+    return "Other"
 
 
 # ── Summary bar ───────────────────────────────────────────────────────────────
@@ -182,7 +197,18 @@ def _bold_font() -> QFont:
     return f
 
 
-def build_dependency_tree(tree: QTreeWidget, report: DependencyReport, on_fix=None) -> None:
+def _action_button(text: str, width: int) -> QPushButton:
+    """Small in-row action button (Fix / Replace). The app-wide QPushButton
+    style pads 7px/18px, which clips text this size — trim padding locally
+    so the full label always fits."""
+    btn = QPushButton(text)
+    btn.setObjectName("primary")
+    btn.setFixedSize(width, 30)
+    btn.setStyleSheet("QPushButton#primary { padding: 4px 6px; font-size: 12px; }")
+    return btn
+
+
+def build_dependency_tree(tree: QTreeWidget, report: DependencyReport) -> None:
     tree.clear()
 
     # ── Player Train ──────────────────────────────────────────────────────
@@ -217,28 +243,6 @@ def build_dependency_tree(tree: QTreeWidget, report: DependencyReport, on_fix=No
                  "" if tr.found else "Traffic file not found in ROUTES\\<route>\\TRAFFIC",
                  theme.WARNING if not tr.found else None)
             sec.addChild(row)
-
-    # ── Missing summary ───────────────────────────────────────────────────
-    if report.missing:
-        sec = _make_section(f"MISSING DEPENDENCIES  ({len(report.missing)})")
-        tree.addTopLevelItem(sec)
-        sec.setExpanded(True)
-        for m in report.missing:
-            row = QTreeWidgetItem()
-            _col(row, 0, f"  {m['name']}")
-            _col(row, 1, "✗  Failed", theme.ERROR)
-            _col(row, 2, m["type"].replace("_", " ").title())
-            consist = m.get("consist", "")
-            _col(row, 3, f"Consist: {consist}" if consist else "", theme.TEXT_MUTED)
-            sec.addChild(row)
-            # Fix button for missing engines and wagons only
-            is_stock = m["type"] in ("missing_engine", "missing_wagon")
-            if on_fix and is_stock and consist and m.get("stock_name"):
-                btn = QPushButton("Fix")
-                btn.setFixedSize(54, 22)
-                btn.setObjectName("primary")
-                btn.clicked.connect(lambda checked=False, _m=m: on_fix(_m))
-                tree.setItemWidget(row, 4, btn)
 
 
 # ── Fix Stock Dialog ──────────────────────────────────────────────────────────
@@ -287,22 +291,36 @@ class FixStockDialog(QDialog):
         layout.addWidget(card)
 
         # ── Replacement dropdown ───────────────────────────────────────────
-        layout.addWidget(QLabel(f"Select replacement {self._kind}:"))
-        self._combo = QComboBox()
-        self._combo.setMinimumWidth(460)
+        layout.addWidget(QLabel(f"Select replacement {self._kind} (type to search):"))
 
-        available = (
+        self._available = (
             file_service.list_all_engines()
             if self._kind == "engine"
             else file_service.list_all_wagons()
         )
-        for name, folder in available:
-            self._combo.addItem(f"{name}  ({folder})", (name, folder))
 
-        if not available:
-            self._combo.addItem(f"No .{'eng' if self._kind == 'engine' else 'wag'} files found in TRAINSET")
-            self._combo.setEnabled(False)
+        # Traction-type filter — only meaningful for engines (electric vs diesel)
+        self._type_filter: QComboBox | None = None
+        if self._kind == "engine":
+            filter_row = QHBoxLayout()
+            filter_row.addWidget(QLabel("Type:"))
+            self._type_filter = QComboBox()
+            self._type_filter.addItems(["All Types", "Electric", "Diesel", "Other"])
+            self._type_filter.currentTextChanged.connect(self._repopulate_combo)
+            filter_row.addWidget(self._type_filter)
+            filter_row.addStretch()
+            layout.addLayout(filter_row)
 
+        self._combo = QComboBox()
+        self._combo.setMinimumWidth(460)
+        self._combo.setEditable(True)
+        self._combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = self._combo.completer()
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+
+        self._repopulate_combo()
         layout.addWidget(self._combo)
 
         # ── Status label ──────────────────────────────────────────────────
@@ -328,12 +346,43 @@ class FixStockDialog(QDialog):
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
 
-        if not available:
+        if not self._available:
             self._btn_one.setEnabled(False)
             self._btn_all.setEnabled(False)
 
+    def _repopulate_combo(self, *_args) -> None:
+        type_filter = self._type_filter.currentText() if self._type_filter else "All Types"
+        items = self._available
+        if type_filter != "All Types":
+            items = [
+                (n, f) for n, f in self._available
+                if _classify_traction(n, f) == type_filter
+            ]
+
+        self._combo.blockSignals(True)
+        self._combo.clear()
+        for name, folder in items:
+            self._combo.addItem(f"{name}  ({folder})", (name, folder))
+        self._combo.setCurrentIndex(-1)
+        self._combo.clearEditText()
+        self._combo.blockSignals(False)
+
+        if not items:
+            placeholder = "No matching stock found" if self._available else (
+                f"No .{'eng' if self._kind == 'engine' else 'wag'} files found in TRAINSET"
+            )
+            self._combo.addItem(placeholder)
+            self._combo.setEnabled(False)
+        else:
+            self._combo.setEnabled(True)
+
     def _selected(self) -> tuple[str, str]:
-        data = self._combo.currentData()
+        idx = self._combo.currentIndex()
+        if idx < 0:
+            idx = self._combo.findText(self._combo.currentText(), Qt.MatchFlag.MatchFixedString)
+        if idx < 0:
+            return ("", "")
+        data = self._combo.itemData(idx)
         return data if data else ("", "")
 
     def _show_result(self, success: bool, message: str, detail: str = "") -> None:
@@ -349,6 +398,9 @@ class FixStockDialog(QDialog):
     def _replace_one(self) -> None:
         new_name, new_folder = self._selected()
         if not new_name:
+            self._status_lbl.setText(
+                f"<span style='color:{theme.WARNING};'>Select a replacement {self._kind} first</span>"
+            )
             return
         result = self._fixer.replace_in_consist(
             consist_name=self._item["consist"],
@@ -363,6 +415,9 @@ class FixStockDialog(QDialog):
     def _replace_all(self) -> None:
         new_name, new_folder = self._selected()
         if not new_name:
+            self._status_lbl.setText(
+                f"<span style='color:{theme.WARNING};'>Select a replacement {self._kind} first</span>"
+            )
             return
         result = self._fixer.replace_in_all_consists(
             old_name=self._item["stock_name"],
@@ -379,16 +434,308 @@ class FixStockDialog(QDialog):
         self._show_result(result.success, result.message, detail)
 
 
+# ── Replace Consist Dialog ────────────────────────────────────────────────────
+
+class ReplaceConsistDialog(QDialog):
+    """Popup to replace a missing consist reference with any other consist,
+    scoped to the service(s) of the current activity that use it."""
+
+    def __init__(self, missing_item: dict, srv_paths: list[Path], file_service, replacer, parent=None) -> None:
+        super().__init__(parent)
+        self._item      = missing_item
+        self._srv_paths = srv_paths
+        self._replacer  = replacer
+
+        self.setWindowTitle("Replace Consist")
+        self.setMinimumWidth(500)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        card = QFrame()
+        card.setStyleSheet(
+            f"QFrame {{ background:{theme.SURFACE}; border:1px solid {theme.BORDER};"
+            f" border-radius:6px; padding:10px; }}"
+        )
+        card_layout = QVBoxLayout(card)
+        card_layout.setSpacing(4)
+
+        missing_lbl = QLabel(
+            f"Replace consist: "
+            f"<span style='color:{theme.ERROR}; font-weight:600;'>{missing_item['name']}</span>"
+        )
+        missing_lbl.setTextFormat(Qt.TextFormat.RichText)
+        card_layout.addWidget(missing_lbl)
+
+        svc_names = ", ".join(p.stem for p in srv_paths) if srv_paths else "(no service in this activity uses it)"
+        svc_lbl = QLabel(f"Used by service(s): <span style='color:{theme.TEXT_MUTED};'>{svc_names}</span>")
+        svc_lbl.setTextFormat(Qt.TextFormat.RichText)
+        svc_lbl.setWordWrap(True)
+        card_layout.addWidget(svc_lbl)
+        layout.addWidget(card)
+
+        layout.addWidget(QLabel("Select replacement consist (type to search):"))
+
+        self._available = file_service.get_consist_names() if file_service else []
+
+        self._combo = QComboBox()
+        self._combo.setMinimumWidth(460)
+        self._combo.setEditable(True)
+        self._combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = self._combo.completer()
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+
+        for name in self._available:
+            self._combo.addItem(name)
+        self._combo.setCurrentIndex(-1)
+        self._combo.clearEditText()
+        layout.addWidget(self._combo)
+
+        self._status_lbl = QLabel("")
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(self._status_lbl)
+
+        btn_row = QHBoxLayout()
+        self._btn_replace = QPushButton("Replace")
+        self._btn_replace.setObjectName("primary")
+        close_btn = QPushButton("Close")
+
+        self._btn_replace.clicked.connect(self._replace)
+        close_btn.clicked.connect(self.accept)
+
+        btn_row.addWidget(self._btn_replace)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        if not self._available or not self._srv_paths:
+            self._btn_replace.setEnabled(False)
+
+    def _selected(self) -> str:
+        idx = self._combo.currentIndex()
+        if idx < 0:
+            idx = self._combo.findText(self._combo.currentText(), Qt.MatchFlag.MatchFixedString)
+        if idx < 0:
+            return self._combo.currentText().strip()
+        return self._combo.itemText(idx)
+
+    def _replace(self) -> None:
+        new_name = self._selected()
+        if not new_name:
+            self._status_lbl.setText(
+                f"<span style='color:{theme.WARNING};'>Select a replacement consist first</span>"
+            )
+            return
+        result = self._replacer.replace_in_services(
+            self._srv_paths, self._item["name"], new_name,
+        )
+        color = theme.SUCCESS if result.success else theme.ERROR
+        self._status_lbl.setText(f"<span style='color:{color};'>{result.message}</span>")
+        if result.success:
+            self._btn_replace.setEnabled(False)
+
+
+# ── Missing Dependencies page ───────────────────────────────────────────────────
+
+class MissingDependenciesPage(QWidget):
+    """Full page listing every missing dependency for the last-checked activity,
+    so long lists don't require scrolling to the bottom of the main dependency
+    tree and there's room to work through fixes one by one."""
+
+    status_message = Signal(str)
+    back_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._file_service = None
+        self._stock_fixer  = None
+        self._replacer     = None
+        self._checker      = None
+        self._report: DependencyReport | None = None
+        self._act_path: Path | None = None
+        self._build_ui()
+
+    def set_file_service(self, fs) -> None:
+        self._file_service = fs
+
+    def set_stock_fixer(self, fixer) -> None:
+        self._stock_fixer = fixer
+
+    def set_replacer(self, replacer) -> None:
+        self._replacer = replacer
+
+    def set_checker(self, checker) -> None:
+        self._checker = checker
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(32, 28, 32, 28)
+        root.setSpacing(14)
+
+        header_row = QHBoxLayout()
+        self._title = SectionTitle("Missing Dependencies", "Every dependency the last check could not resolve")
+        header_row.addWidget(self._title)
+        header_row.addStretch()
+        back_btn = QPushButton("← Back to Check")
+        back_btn.setObjectName("primary")
+        back_btn.clicked.connect(self.back_requested.emit)
+        header_row.addWidget(back_btn)
+        root.addLayout(header_row)
+        root.addWidget(Separator())
+
+        self._summary_lbl = QLabel("")
+        self._summary_lbl.setTextFormat(Qt.TextFormat.RichText)
+        root.addWidget(self._summary_lbl)
+
+        self._tree = QTreeWidget()
+        self._tree.setHeaderLabels(["Name", "Type", "Detail", ""])
+        self._tree.setAlternatingRowColors(True)
+        self._tree.setColumnWidth(0, 320)
+        self._tree.setColumnWidth(1, 160)
+        self._tree.setColumnWidth(2, 320)
+        self._tree.setColumnWidth(3, 110)
+        self._tree.setIndentation(18)
+        self._tree.setUniformRowHeights(False)
+        self._tree.setStyleSheet(
+            "QTreeWidget::item { padding: 6px 8px; min-height: 34px; }"
+        )
+        root.addWidget(self._tree, 1)
+
+    def show_report(self, report: DependencyReport, act_path: Path | None = None) -> None:
+        self._report = report
+        if act_path is not None:
+            self._act_path = act_path
+        self._summary_lbl.setText(
+            f"<span style='font-size:15px;font-weight:700;'>{report.activity_name}</span>"
+            f"<br><span style='color:{theme.TEXT_MUTED};'>"
+            f"{len(report.missing)} missing dependenc{'y' if len(report.missing) == 1 else 'ies'}"
+            f" in route '{report.route_name}'</span>"
+        )
+        self._tree.clear()
+        on_fix = self._open_fix_dialog if (self._stock_fixer and self._file_service) else None
+        on_replace = self._open_replace_dialog if (self._replacer and self._file_service) else None
+
+        # Group missing engines/wagons under their consist (the same consist is usually
+        # shared by many AI trains, which otherwise repeats the identical missing stock
+        # entry once per train). Everything else (services, consists, paths) stays flat.
+        by_consist: dict[str, list[dict]] = {}
+        other_items: list[dict] = []
+        seen: set[tuple] = set()
+        for m in report.missing:
+            consist = m.get("consist", "")
+            is_stock = m["type"] in ("missing_engine", "missing_wagon") and consist
+            key = (m["type"], m["name"], consist)
+            if key in seen:
+                continue
+            seen.add(key)
+            if is_stock:
+                by_consist.setdefault(consist, []).append(m)
+            else:
+                other_items.append(m)
+
+        def _add_fix_button(row: QTreeWidgetItem, m: dict) -> None:
+            if on_fix and m.get("stock_name"):
+                btn = _action_button("Fix", 64)
+                btn.clicked.connect(lambda checked=False, _m=m: on_fix(_m))
+                self._tree.setItemWidget(row, 3, btn)
+
+        for consist_name in sorted(by_consist):
+            items = by_consist[consist_name]
+            group = QTreeWidgetItem()
+            _col(group, 0, f"Consist: {consist_name}")
+            _col(group, 1, f"{len(items)} missing")
+            group.setFont(0, _bold_font())
+            group.setForeground(0, QColor(theme.TEXT))
+            group.setBackground(0, QColor(theme.SURFACE2))
+            group.setBackground(1, QColor(theme.SURFACE2))
+            group.setBackground(2, QColor(theme.SURFACE2))
+            group.setBackground(3, QColor(theme.SURFACE2))
+            self._tree.addTopLevelItem(group)
+            group.setExpanded(True)
+            if on_replace:
+                btn = _action_button("Replace", 100)
+                btn.clicked.connect(lambda checked=False, _n=consist_name: on_replace({"name": _n}))
+                self._tree.setItemWidget(group, 3, btn)
+            for m in items:
+                row = QTreeWidgetItem()
+                _col(row, 0, f"  {m['name']}")
+                _col(row, 1, m["type"].replace("_", " ").title())
+                row.setForeground(0, QColor(theme.ERROR))
+                group.addChild(row)
+                _add_fix_button(row, m)
+
+        for m in other_items:
+            row = QTreeWidgetItem()
+            _col(row, 0, m["name"])
+            _col(row, 1, m["type"].replace("_", " ").title())
+            _col(row, 2, "", theme.TEXT_MUTED)
+            row.setForeground(0, QColor(theme.ERROR))
+            self._tree.addTopLevelItem(row)
+            if on_replace and m["type"] == "missing_consist":
+                btn = _action_button("Replace", 100)
+                btn.clicked.connect(lambda checked=False, _m=m: on_replace(_m))
+                self._tree.setItemWidget(row, 3, btn)
+
+    def _open_fix_dialog(self, missing_item: dict) -> None:
+        dlg = FixStockDialog(missing_item, self._file_service, self._stock_fixer, parent=self)
+        dlg.exec()
+        self._refresh_after_fix()
+
+    def _service_paths_for_consist(self, consist_name: str) -> list[Path]:
+        """Every service .srv path in the current activity whose consist matches
+        (case-insensitively) the given missing consist name."""
+        if not self._report:
+            return []
+        trains = ([self._report.player] if self._report.player else []) + self._report.ai_trains
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        for t in trains:
+            svc = t.service
+            if (svc.consist and svc.srv_path
+                    and svc.consist.name.lower() == consist_name.lower()
+                    and svc.srv_path not in seen):
+                seen.add(svc.srv_path)
+                paths.append(svc.srv_path)
+        return paths
+
+    def _open_replace_dialog(self, missing_item: dict) -> None:
+        srv_paths = self._service_paths_for_consist(missing_item["name"])
+        dlg = ReplaceConsistDialog(missing_item, srv_paths, self._file_service, self._replacer, parent=self)
+        dlg.exec()
+        self._refresh_after_fix()
+
+    def _refresh_after_fix(self) -> None:
+        """Re-run the dependency check so items that were just fixed disappear
+        from the list instead of the page showing a stale snapshot."""
+        if not self._checker or not self._report or not self._act_path:
+            return
+        try:
+            new_report = self._checker.check(self._report.route_name, self._act_path)
+        except Exception as e:
+            self.status_message.emit(f"Could not refresh after fix: {e}")
+            return
+        self.show_report(new_report)
+        self.status_message.emit(
+            f"Refreshed — {len(new_report.missing)} missing dependenc"
+            f"{'y' if len(new_report.missing) == 1 else 'ies'} remaining"
+        )
+
+
 # ── Check page ────────────────────────────────────────────────────────────────
 
 class CheckPage(QWidget):
     status_message = Signal(str)
+    show_missing_requested = Signal(object, object)  # DependencyReport, act_path
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._checker      = None
         self._file_service = None
-        self._stock_fixer  = None
         self._worker: Worker | None = None
         self._report: DependencyReport | None = None
         self._act_path: Path | None = None
@@ -401,9 +748,6 @@ class CheckPage(QWidget):
     def set_file_service(self, fs) -> None:
         self._file_service = fs
         self._refresh_routes()
-
-    def set_stock_fixer(self, fixer) -> None:
-        self._stock_fixer = fixer
 
     def append_log(self, level: str, message: str) -> None:
         self._log_panel.append_entry(level, message)
@@ -441,6 +785,11 @@ class CheckPage(QWidget):
         self._export_btn.setEnabled(False)
         self._export_btn.clicked.connect(self._export_report)
 
+        self._missing_btn = QPushButton("View Missing")
+        self._missing_btn.setObjectName("danger")
+        self._missing_btn.setEnabled(False)
+        self._missing_btn.clicked.connect(self._show_missing_page)
+
         sel.addWidget(QLabel("Route:"))
         sel.addWidget(self._route_cb)
         sel.addSpacing(8)
@@ -448,6 +797,7 @@ class CheckPage(QWidget):
         sel.addWidget(self._activity_cb)
         sel.addStretch()
         sel.addWidget(self._check_btn)
+        sel.addWidget(self._missing_btn)
         sel.addWidget(self._export_btn)
         root.addLayout(sel)
 
@@ -522,6 +872,8 @@ class CheckPage(QWidget):
         self._check_btn.setEnabled(False)
         self._export_btn.setEnabled(False)
         self._raw_btn.setEnabled(False)
+        self._missing_btn.setEnabled(False)
+        self._missing_btn.setText("View Missing")
         self._tree.clear()
         self._log_panel.clear()
         self._summary.reset()
@@ -544,9 +896,13 @@ class CheckPage(QWidget):
         self._raw_btn.setEnabled(True)
         self._report = report
 
+        self._missing_btn.setEnabled(bool(report.missing))
+        self._missing_btn.setText(
+            f"View Missing ({len(report.missing)})" if report.missing else "View Missing"
+        )
+
         self._summary.update_report(report)
-        on_fix = self._open_fix_dialog if (self._stock_fixer and self._file_service) else None
-        build_dependency_tree(self._tree, report, on_fix=on_fix)
+        build_dependency_tree(self._tree, report)
 
         c = report.counts()
         msg = (
@@ -561,9 +917,10 @@ class CheckPage(QWidget):
         self._progress.update(0, f"Error: {msg}")
         self.status_message.emit(f"Error: {msg}")
 
-    def _open_fix_dialog(self, missing_item: dict) -> None:
-        dlg = FixStockDialog(missing_item, self._file_service, self._stock_fixer, parent=self)
-        dlg.exec()
+    def _show_missing_page(self) -> None:
+        if not self._report or not self._report.missing:
+            return
+        self.show_missing_requested.emit(self._report, self._act_path)
 
     def _show_raw_block(self) -> None:
         """Dump the raw Player_Service_Definition and Traffic_Definition blocks into the log panel."""

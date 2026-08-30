@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from services.file_service import FileService, _read_msts_file
+from services.file_service import FileService, _read_msts_file_with_encoding
 from services.backup_service import BackupService
 from services.logger_service import LoggerService
 
@@ -14,6 +14,20 @@ class FixResult:
     updated: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     message: str = ""
+
+
+def _stock_pattern(keyword: str, name: str, folder: str) -> re.Pattern:
+    """Match `Keyword ( name folder )` whether or not name/folder are quoted
+    in the file (MSTS quotes any token containing spaces, e.g. many folder
+    display names like "BGPro - LHB AC Rajdhani Coaches")."""
+    return re.compile(
+        rf'(\b{keyword}\s*\(\s*)"?{re.escape(name)}"?(\s+)"?{re.escape(folder)}"?(\s*\))',
+        re.IGNORECASE,
+    )
+
+
+def _quoted_if_needed(value: str) -> str:
+    return f'"{value}"' if re.search(r'\s', value) else value
 
 
 class StockFixer:
@@ -58,14 +72,11 @@ class StockFixer:
     ) -> FixResult:
         """Replace the stock item in every .con file that references it."""
         keyword = "EngineData" if kind == "engine" else "WagonData"
-        pattern = re.compile(
-            rf'\b{keyword}\s*\(\s*{re.escape(old_name)}\s+{re.escape(old_folder)}\s*\)',
-            re.IGNORECASE,
-        )
+        pattern = _stock_pattern(keyword, old_name, old_folder)
         affected: list[Path] = []
         for con_path in self._fs.list_consist_files():
             try:
-                if pattern.search(_read_msts_file(con_path)):
+                if pattern.search(_read_msts_file_with_encoding(con_path)[0]):
                     affected.append(con_path)
             except Exception:
                 pass
@@ -101,16 +112,17 @@ class StockFixer:
         kind: str,
     ) -> tuple[bool, str]:
         keyword = "EngineData" if kind == "engine" else "WagonData"
-        pattern = re.compile(
-            rf'\b{keyword}\s*\(\s*{re.escape(old_name)}\s+{re.escape(old_folder)}\s*\)',
-            re.IGNORECASE,
-        )
+        pattern = _stock_pattern(keyword, old_name, old_folder)
+        name_repl = _quoted_if_needed(new_name)
+        folder_repl = _quoted_if_needed(new_folder)
         try:
-            text = _read_msts_file(con_path)
-            new_text = pattern.sub(f"{keyword} ( {new_name} {new_folder} )", text)
+            text, encoding = _read_msts_file_with_encoding(con_path)
+            new_text = pattern.sub(
+                lambda m: f"{m.group(1)}{name_repl}{m.group(2)}{folder_repl}{m.group(3)}", text
+            )
             if new_text == text:
                 return False, "Stock reference not found in file"
-            con_path.write_text(new_text, encoding="utf-8")
+            con_path.write_text(new_text, encoding=encoding)
             return True, f"Updated {con_path.name}"
         except OSError as e:
             return False, str(e)

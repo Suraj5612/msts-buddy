@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from services.file_service import FileService
+from services.file_service import FileService, _read_msts_file_with_encoding
 from services.backup_service import BackupService
 from services.logger_service import LoggerService
 
@@ -26,6 +26,19 @@ class ReplaceResult:
 
 
 ProgressCallback = Callable[[int, str], None]
+
+
+def _train_config_pattern(name: str) -> re.Pattern:
+    """Match Train_Config ( name ) whether or not `name` is quoted in the file
+    (MSTS quotes any value containing spaces, e.g. multi-word consist names)."""
+    return re.compile(
+        rf'(\bTrain_Config\s*\(\s*)"?{re.escape(name)}"?(\s*\))',
+        re.IGNORECASE,
+    )
+
+
+def _quoted_if_needed(name: str) -> str:
+    return f'"{name}"' if re.search(r'\s', name) else name
 
 
 class ConsistReplacer:
@@ -123,26 +136,21 @@ class ConsistReplacer:
         total = len(files_to_backup)
         for idx, srv_path in enumerate(files_to_backup):
             pct = 20 + int(75 * idx / max(total, 1))
-            try:
-                text = srv_path.read_text(encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                try:
-                    text = srv_path.read_text(encoding="windows-1252")
-                except Exception as e:
-                    result.errors.append(f"{srv_path.name}: {e}")
-                    continue
+            text, encoding = _read_msts_file_with_encoding(srv_path)
+            if not text:
+                result.errors.append(f"{srv_path.name}: could not decode file")
+                continue
 
             modified = text
             for missing, replacement in replacements.items():
-                pattern = re.compile(
-                    rf'(\bTrain_Config\s*\(\s*){re.escape(missing)}(\s*\))',
-                    re.IGNORECASE,
+                repl = _quoted_if_needed(replacement)
+                modified = _train_config_pattern(missing).sub(
+                    lambda m, _r=repl: f'{m.group(1)}{_r}{m.group(2)}', modified
                 )
-                modified = pattern.sub(rf'\g<1>{replacement}\g<2>', modified)
 
             if modified != text:
                 try:
-                    srv_path.write_text(modified, encoding="utf-8")
+                    srv_path.write_text(modified, encoding=encoding)
                     result.replaced_in.append(srv_path.name)
                     _p(pct, f"Updated: {srv_path.name}")
                 except OSError as e:
@@ -154,6 +162,45 @@ class ConsistReplacer:
             if result.success else "No service files required changes"
         )
         _p(100, result.message)
+        return result
+
+    def replace_in_services(
+        self,
+        srv_paths: list[Path],
+        old_name: str,
+        new_name: str,
+    ) -> ReplaceResult:
+        """Replace a consist reference (Train_Config) in a specific set of
+        service files only — used when fixing one activity's missing consist
+        rather than scanning every route."""
+        result = ReplaceResult(success=False)
+        if not srv_paths:
+            result.message = "No service files reference this consist"
+            return result
+
+        self._backup.backup_files(srv_paths, "Consist_Replace")
+
+        pattern = _train_config_pattern(old_name)
+        repl = _quoted_if_needed(new_name)
+        for srv_path in srv_paths:
+            text, encoding = _read_msts_file_with_encoding(srv_path)
+            if not text:
+                result.errors.append(f"{srv_path.name}: could not decode file")
+                continue
+            modified = pattern.sub(lambda m: f'{m.group(1)}{repl}{m.group(2)}', text)
+            if modified != text:
+                try:
+                    srv_path.write_text(modified, encoding=encoding)
+                    result.replaced_in.append(srv_path.name)
+                    self._log.info(f"Consist_Replace: {old_name} -> {new_name} in {srv_path.name}")
+                except OSError as e:
+                    result.errors.append(f"{srv_path.name}: {e}")
+
+        result.success = len(result.replaced_in) > 0
+        result.message = (
+            f"Updated {len(result.replaced_in)} service file(s)"
+            if result.success else "No service files required changes"
+        )
         return result
 
     def _find_service(self, route_name: str, name: str) -> Path | None:

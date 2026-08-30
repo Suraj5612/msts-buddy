@@ -9,6 +9,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtCore import Qt
 
 from ui.main_window import MainWindow
+from ui.splash_screen import SplashScreen
 from ui.theme import STYLESHEET
 
 
@@ -21,12 +22,17 @@ def main() -> None:
     app.setStyleSheet(STYLESHEET)
 
     window = MainWindow()
-    window.show()
 
-    # Navigate to settings on first run
-    from services.settings_service import SettingsService
-    if not SettingsService.instance().is_configured():
-        window._navigate("settings")  # noqa: SLF001
+    def _show_main_window() -> None:
+        window.show()
+        # Navigate to settings on first run
+        from services.settings_service import SettingsService
+        if not SettingsService.instance().is_configured():
+            window._navigate("settings")  # noqa: SLF001
+
+    splash = SplashScreen()
+    splash.finished.connect(_show_main_window)
+    splash.start()
 
     sys.exit(app.exec())
 

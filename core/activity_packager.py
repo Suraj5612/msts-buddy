@@ -4,7 +4,15 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from services.file_service import FileService, _read_msts_file
+from services.file_service import (
+    FileService,
+    _read_msts_file,
+    _extract_block,
+    _extract_all_blocks,
+    _extract_quoted,
+    _extract_inner,
+    _clean_msts_value,
+)
 from services.logger_service import LoggerService
 from core.activity_checker import DependencyResolver
 
@@ -72,16 +80,40 @@ class ActivityPackager:
                 _add(svc.path.pat_path)
 
         # Traffic file (.trf): DependencyResolver folds traffic services into ai_trains
-        # but doesn't store the .trf path — extract it directly from the .act
+        # but doesn't store the .trf path — extract it directly from the .act.
+        # The name after "Traffic_Definition (" is often an unquoted bareword, not "quoted".
         text = _read_msts_file(act_path)
-        trf_match = re.search(r'\bTraffic_Definition\s*\(\s*"([^"]+)"', text, re.IGNORECASE)
+        trf_match = re.search(
+            r'\bTraffic_Definition\s*\(\s*(?:"([^"]+)"|([^\s()"]+))',
+            text, re.IGNORECASE,
+        )
         if trf_match:
-            trf_name = trf_match.group(1).strip()
+            trf_name = (trf_match.group(1) or trf_match.group(2)).strip()
             trf_path = self._fs.find_traffic_file(route_name, trf_name)
             if trf_path:
                 _add(trf_path)
             else:
                 self._log.warning(f"Traffic file not found: {trf_name}.trf")
+
+        # Header-level PathID: MSTS uses this for the "trails" path followed by
+        # loose/free-roaming background traffic, separate from any service's own PathID.
+        header_block = _extract_block(text, "Tr_Activity_Header")
+        if header_block:
+            trails_path = _clean_msts_value(
+                _extract_quoted(header_block, "PathID") or _extract_inner(header_block, "PathID")
+            )
+            if trails_path:
+                _add(self._fs.find_path_file(route_name, trails_path))
+
+        # Static rolling stock placed directly in the world (ActivityObject / WagonsList)
+        # references a consist by name but has no Service_Definition of its own, so the
+        # dependency tree above never sees it.
+        for obj_block in _extract_all_blocks(text, "ActivityObject"):
+            if not re.search(r'\bObjectType\s*\(\s*WagonsList\s*\)', obj_block, re.IGNORECASE):
+                continue
+            m = re.search(r'\bTrainCfg\s*\(\s*"([^"]+)"', obj_block, re.IGNORECASE)
+            if m:
+                _add(self._fs.find_consist_file(m.group(1).strip()))
 
         _p(50, f"Collected {len(collected)} files")
 
