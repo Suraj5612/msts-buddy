@@ -19,6 +19,7 @@ class DeletePage(QWidget):
         self._deleter = None
         self._file_service = None
         self._worker: Worker | None = None
+        self._preview_worker: Worker | None = None
         self._act_paths: dict[str, Path] = {}
         self._build_ui()
 
@@ -105,10 +106,40 @@ class DeletePage(QWidget):
         route = self._route_cb.currentText()
         if not route or not act_stem or not self._deleter:
             return
-        files = self._deleter.get_activity_files(route, act_stem)
+
+        # Resolving the full dependency tree (consist -> engines/wagons, path, traffic)
+        # used to run inline here on the UI thread. With a few thousand consists/stock
+        # files that scan can take long enough that the window reads "Not Responding" —
+        # run it in the background instead, same as Check/Fix already do.
+        self._progress.reset()
+        self._progress.update(0, "Scanning activity dependencies…")
+
+        def do_scan(progress=None):
+            return self._deleter.get_activity_files(route, act_stem)
+
+        self._preview_worker = Worker(do_scan)
+        self._preview_worker.succeeded.connect(
+            lambda files, _stem=act_stem, _route=route: self._on_preview_done(_route, _stem, files)
+        )
+        self._preview_worker.error.connect(self._on_preview_error)
+        self._preview_worker.start()
+
+    def _on_preview_done(self, route: str, act_stem: str, files: list[Path]) -> None:
+        # The user may have changed the route/activity selection while this was running —
+        # discard a stale result rather than showing it against the current selection.
+        if route != self._route_cb.currentText() or act_stem != self._activity_cb.currentText():
+            return
         for f in files:
             self._file_list.addItem(QListWidgetItem(f"  {f.name}  ({f.suffix.upper()})"))
         self._delete_btn.setEnabled(len(files) > 0)
+        self._progress.update(
+            100 if files else 0,
+            f"{len(files)} file(s) will be deleted" if files else "No files found for this activity",
+        )
+
+    def _on_preview_error(self, msg: str) -> None:
+        self._log.append_entry("ERROR", f"Could not scan activity dependencies: {msg}")
+        self._progress.update(0, "Ready")
 
     def _confirm_delete(self) -> None:
         route = self._route_cb.currentText()
@@ -135,7 +166,7 @@ class DeletePage(QWidget):
 
         self._worker = Worker(do_delete)
         self._worker.progress.connect(self._progress.update)
-        self._worker.finished.connect(self._on_done)
+        self._worker.succeeded.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()
 

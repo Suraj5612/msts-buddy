@@ -143,5 +143,7 @@ class ActivityDeleter:
 
         result.success = len(result.deleted_files) > 0
         result.message = f"Deleted {len(result.deleted_files)} files"
+        if result.deleted_files:
+            self._fs.invalidate_cache()
         _p(100, result.message)
         return result

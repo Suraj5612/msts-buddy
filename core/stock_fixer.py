@@ -70,30 +70,46 @@ class StockFixer:
         new_folder: str,
         kind: str,
     ) -> FixResult:
-        """Replace the stock item in every .con file that references it."""
+        """Replace the stock item in every .con file that references it.
+
+        Reads each consist exactly once (find affected + build the replacement text in
+        the same pass) instead of reading it once to check and again to rewrite — with
+        folders holding thousands of consists, that halves the I/O for this operation."""
         keyword = "EngineData" if kind == "engine" else "WagonData"
         pattern = _stock_pattern(keyword, old_name, old_folder)
-        affected: list[Path] = []
+        name_repl = _quoted_if_needed(new_name)
+        folder_repl = _quoted_if_needed(new_folder)
+
+        pending: dict[Path, tuple[str, str]] = {}  # con_path -> (new_text, encoding)
         for con_path in self._fs.list_consist_files():
             try:
-                if pattern.search(_read_msts_file_with_encoding(con_path)[0]):
-                    affected.append(con_path)
+                text, encoding = _read_msts_file_with_encoding(con_path)
             except Exception:
-                pass
+                continue
+            if not text or not pattern.search(text):
+                continue
+            new_text = pattern.sub(
+                lambda m: f"{m.group(1)}{name_repl}{m.group(2)}{folder_repl}{m.group(3)}", text
+            )
+            if new_text != text:
+                pending[con_path] = (new_text, encoding)
 
-        if not affected:
+        if not pending:
             return FixResult(success=False, message="No consists found referencing this stock item")
 
+        affected = list(pending.keys())
         self._backup.backup_files(affected, "StockFix")
 
         result = FixResult(success=False)
         for con_path in affected:
-            ok, _ = self._rewrite(con_path, old_name, old_folder, new_name, new_folder, kind)
-            if ok:
+            new_text, encoding = pending[con_path]
+            try:
+                con_path.write_text(new_text, encoding=encoding)
                 result.updated.append(con_path.name)
                 self._log.info(f"StockFix: replaced {old_name} → {new_name} in {con_path.name}")
-            else:
+            except OSError as e:
                 result.errors.append(con_path.name)
+                self._log.error(f"StockFix: could not write {con_path.name}: {e}")
 
         result.success = bool(result.updated)
         result.message = (

@@ -4,14 +4,14 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QComboBox, QCompleter, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QPushButton, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from ui import theme
-from ui.widgets import LogPanel, ProgressPanel, SectionTitle, Separator, Worker
-from core.activity_checker import CheckStatus, DependencyReport, TrainDependency
+from ui.widgets import BusyOverlay, COMBO_SEARCH_ROLE, LogPanel, make_combo_searchable, ProgressPanel, SectionTitle, Separator, Worker
+from core.activity_checker import CheckStatus, DependencyReport, StaticConsistDependency, TrainDependency
 
 
 # ── Colour / mark helpers ─────────────────────────────────────────────────────
@@ -111,13 +111,13 @@ def _col(item: QTreeWidgetItem, col: int, text: str, color: str | None = None) -
         item.setForeground(col, QColor(color))
 
 
-def _make_section(label: str) -> QTreeWidgetItem:
+def _make_section(label: str, color: str | None = None) -> QTreeWidgetItem:
     """Bold top-level section header row."""
     row = QTreeWidgetItem([label, "", "", ""])
     font = QFont()
     font.setBold(True)
     row.setFont(0, font)
-    row.setForeground(0, QColor(theme.TEXT))
+    row.setForeground(0, QColor(color or theme.TEXT))
     row.setBackground(0, QColor(theme.SURFACE2))
     row.setBackground(1, QColor(theme.SURFACE2))
     row.setBackground(2, QColor(theme.SURFACE2))
@@ -172,7 +172,6 @@ def _add_train_rows(parent: QTreeWidget | QTreeWidgetItem, t: TrainDependency) -
                      "" if s.found else f"{s.filename} not found in TRAINSET\\{s.folder}",
                      theme.ERROR if not s.found else None)
                 con_row.addChild(s_row)
-            con_row.setExpanded(bool(con.missing_stock))
 
     # Path row
     if svc.path:
@@ -186,8 +185,6 @@ def _add_train_rows(parent: QTreeWidget | QTreeWidgetItem, t: TrainDependency) -
              theme.ERROR if not p.found else None)
         train_row.addChild(path_row)
 
-    # Expand train row if it has any failures
-    train_row.setExpanded(t.status != CheckStatus.PASSED)
     return train_row
 
 
@@ -208,41 +205,80 @@ def _action_button(text: str, width: int) -> QPushButton:
     return btn
 
 
+def _add_traffic_row(parent: QTreeWidgetItem, tr) -> None:
+    row = QTreeWidgetItem()
+    _col(row, 0, f"  {tr.name}")
+    _col(row, 1, _badge(tr.status), _COLOR[tr.status])
+    _col(row, 2, tr.filename)
+    _col(row, 3,
+         "" if tr.found else "Traffic file not found in ROUTES\\<route>\\TRAFFIC",
+         theme.WARNING if not tr.found else None)
+    parent.addChild(row)
+
+
+def _add_static_consist_rows(parent: QTreeWidgetItem, sc: StaticConsistDependency) -> QTreeWidgetItem:
+    """Add a static (idle, service-less) consist and its stock as tree rows."""
+    con = sc.consist
+    row = QTreeWidgetItem()
+    _col(row, 0, sc.label)
+    _col(row, 1, _badge(sc.status), _COLOR[sc.status])
+    _col(row, 2, con.filename)
+    _col(row, 3,
+         "" if con.found else "Consist not found in TRAINS\\CONSISTS",
+         theme.ERROR if not con.found else None)
+    row.setFont(0, _bold_font())
+    parent.addChild(row)
+
+    if con.found:
+        for s in con.stock:
+            s_row = QTreeWidgetItem()
+            icon = "  ⚙ Engine" if s.kind == "Engine" else "  ▭ Wagon"
+            _col(s_row, 0, icon)
+            _col(s_row, 1, _badge(s.status), _COLOR[s.status])
+            _col(s_row, 2, f"{s.name}  ({s.folder})")
+            _col(s_row, 3,
+                 "" if s.found else f"{s.filename} not found in TRAINSET\\{s.folder}",
+                 theme.ERROR if not s.found else None)
+            row.addChild(s_row)
+    return row
+
+
 def build_dependency_tree(tree: QTreeWidget, report: DependencyReport) -> None:
+    """Two top-level groups — FAILED and PASSED — each collapsed by default.
+    Every train (player + AI), traffic entry, and static consist is sorted
+    into one group or the other by its own status, so every problem in the
+    activity lands in one place instead of being scattered across
+    Player/AI/Traffic sections. Leaving everything collapsed keeps a large
+    tree scannable; the user expands whatever they want to look at."""
     tree.clear()
 
-    # ── Player Train ──────────────────────────────────────────────────────
-    if report.player:
-        sec = _make_section("PLAYER TRAIN")
-        tree.addTopLevelItem(sec)
-        sec.setExpanded(True)
-        _add_train_rows(sec, report.player)
-        sec.child(0).setExpanded(True)
+    all_trains: list[TrainDependency] = ([report.player] if report.player else []) + list(report.ai_trains)
+    failed_trains  = [t for t in all_trains if t.status != CheckStatus.PASSED]
+    passed_trains  = [t for t in all_trains if t.status == CheckStatus.PASSED]
+    failed_traffic = [tr for tr in report.traffic if tr.status != CheckStatus.PASSED]
+    passed_traffic = [tr for tr in report.traffic if tr.status == CheckStatus.PASSED]
+    failed_static  = [sc for sc in report.static_consists if sc.status != CheckStatus.PASSED]
+    passed_static  = [sc for sc in report.static_consists if sc.status == CheckStatus.PASSED]
 
-    # ── AI Trains ─────────────────────────────────────────────────────────
-    if report.ai_trains:
-        sec = _make_section(f"AI TRAINS  ({len(report.ai_trains)})")
+    def _build_group(
+        label: str, color: str,
+        trains: list[TrainDependency], traffic: list, statics: list[StaticConsistDependency],
+    ) -> None:
+        total = len(trains) + len(traffic) + len(statics)
+        if not total:
+            return
+        sec = _make_section(f"{label}  ({total})", color)
         tree.addTopLevelItem(sec)
-        has_fail = any(t.status != CheckStatus.PASSED for t in report.ai_trains)
-        sec.setExpanded(has_fail)
-        for t in report.ai_trains:
+        sec.setExpanded(False)
+        for t in trains:
             _add_train_rows(sec, t)
+        for tr in traffic:
+            _add_traffic_row(sec, tr)
+        for sc in statics:
+            _add_static_consist_rows(sec, sc)
 
-    # ── Traffic ───────────────────────────────────────────────────────────
-    if report.traffic:
-        sec = _make_section(f"TRAFFIC  ({len(report.traffic)})")
-        tree.addTopLevelItem(sec)
-        has_fail = any(tr.status != CheckStatus.PASSED for tr in report.traffic)
-        sec.setExpanded(has_fail)
-        for tr in report.traffic:
-            row = QTreeWidgetItem()
-            _col(row, 0, f"  {tr.name}")
-            _col(row, 1, _badge(tr.status), _COLOR[tr.status])
-            _col(row, 2, tr.filename)
-            _col(row, 3,
-                 "" if tr.found else "Traffic file not found in ROUTES\\<route>\\TRAFFIC",
-                 theme.WARNING if not tr.found else None)
-            sec.addChild(row)
+    _build_group("FAILED", theme.ERROR,   failed_trains, failed_traffic, failed_static)
+    _build_group("PASSED", theme.SUCCESS, passed_trains, passed_traffic, passed_static)
 
 
 # ── Fix Stock Dialog ──────────────────────────────────────────────────────────
@@ -256,6 +292,7 @@ class FixStockDialog(QDialog):
         self._fs     = file_service
         self._fixer  = stock_fixer
         self._kind   = "engine" if missing_item["type"] == "missing_engine" else "wagon"
+        self._worker: Worker | None = None
 
         self.setWindowTitle("Fix Missing Stock")
         self.setMinimumWidth(500)
@@ -315,12 +352,9 @@ class FixStockDialog(QDialog):
         self._combo.setMinimumWidth(460)
         self._combo.setEditable(True)
         self._combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        completer = self._combo.completer()
-        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
 
         self._repopulate_combo()
+        make_combo_searchable(self._combo, search_role=COMBO_SEARCH_ROLE)
         layout.addWidget(self._combo)
 
         # ── Status label ──────────────────────────────────────────────────
@@ -334,21 +368,23 @@ class FixStockDialog(QDialog):
         self._btn_one = QPushButton("Replace in This Consist")
         self._btn_one.setObjectName("primary")
         self._btn_all = QPushButton("Replace in All Consists")
-        close_btn = QPushButton("Close")
+        self._close_btn = QPushButton("Close")
 
         self._btn_one.clicked.connect(self._replace_one)
         self._btn_all.clicked.connect(self._replace_all)
-        close_btn.clicked.connect(self.accept)
+        self._close_btn.clicked.connect(self.accept)
 
         btn_row.addWidget(self._btn_one)
         btn_row.addWidget(self._btn_all)
         btn_row.addStretch()
-        btn_row.addWidget(close_btn)
+        btn_row.addWidget(self._close_btn)
         layout.addLayout(btn_row)
 
         if not self._available:
             self._btn_one.setEnabled(False)
             self._btn_all.setEnabled(False)
+
+        self._overlay = BusyOverlay(self)
 
     def _repopulate_combo(self, *_args) -> None:
         type_filter = self._type_filter.currentText() if self._type_filter else "All Types"
@@ -363,6 +399,7 @@ class FixStockDialog(QDialog):
         self._combo.clear()
         for name, folder in items:
             self._combo.addItem(f"{name}  ({folder})", (name, folder))
+            self._combo.setItemData(self._combo.count() - 1, name, COMBO_SEARCH_ROLE)
         self._combo.setCurrentIndex(-1)
         self._combo.clearEditText()
         self._combo.blockSignals(False)
@@ -395,6 +432,43 @@ class FixStockDialog(QDialog):
             self._btn_one.setEnabled(False)
             self._btn_all.setEnabled(False)
 
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        for w in (self._btn_one, self._btn_all, self._close_btn, self._combo):
+            w.setEnabled(not busy)
+        if self._type_filter:
+            self._type_filter.setEnabled(not busy)
+        if busy:
+            self._overlay.start(message)
+        else:
+            self._overlay.stop()
+            # Re-disable controls that should stay off (e.g. no stock available).
+            if not self._available:
+                self._btn_one.setEnabled(False)
+                self._btn_all.setEnabled(False)
+                self._combo.setEnabled(False)
+
+    def _run_async(self, work, on_done) -> None:
+        self._set_busy(True, "Applying replacement, please wait…")
+        self._worker = Worker(lambda progress=None: work())
+        self._worker.succeeded.connect(on_done)
+        self._worker.error.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_worker_error(self, msg: str) -> None:
+        self._set_busy(False)
+        self._status_lbl.setText(f"<span style='color:{theme.ERROR};'>Error: {msg}</span>")
+
+    def closeEvent(self, event) -> None:
+        if self._worker and self._worker.isRunning():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        super().reject()
+
     def _replace_one(self) -> None:
         new_name, new_folder = self._selected()
         if not new_name:
@@ -402,14 +476,20 @@ class FixStockDialog(QDialog):
                 f"<span style='color:{theme.WARNING};'>Select a replacement {self._kind} first</span>"
             )
             return
-        result = self._fixer.replace_in_consist(
-            consist_name=self._item["consist"],
-            old_name=self._item["stock_name"],
-            old_folder=self._item["stock_folder"],
-            new_name=new_name,
-            new_folder=new_folder,
-            kind=self._kind,
+        self._run_async(
+            lambda: self._fixer.replace_in_consist(
+                consist_name=self._item["consist"],
+                old_name=self._item["stock_name"],
+                old_folder=self._item["stock_folder"],
+                new_name=new_name,
+                new_folder=new_folder,
+                kind=self._kind,
+            ),
+            self._on_replace_one_done,
         )
+
+    def _on_replace_one_done(self, result) -> None:
+        self._set_busy(False)
         self._show_result(result.success, result.message)
 
     def _replace_all(self) -> None:
@@ -419,13 +499,19 @@ class FixStockDialog(QDialog):
                 f"<span style='color:{theme.WARNING};'>Select a replacement {self._kind} first</span>"
             )
             return
-        result = self._fixer.replace_in_all_consists(
-            old_name=self._item["stock_name"],
-            old_folder=self._item["stock_folder"],
-            new_name=new_name,
-            new_folder=new_folder,
-            kind=self._kind,
+        self._run_async(
+            lambda: self._fixer.replace_in_all_consists(
+                old_name=self._item["stock_name"],
+                old_folder=self._item["stock_folder"],
+                new_name=new_name,
+                new_folder=new_folder,
+                kind=self._kind,
+            ),
+            self._on_replace_all_done,
         )
+
+    def _on_replace_all_done(self, result) -> None:
+        self._set_busy(False)
         detail = ""
         if result.updated:
             names = ", ".join(result.updated[:4])
@@ -445,6 +531,7 @@ class ReplaceConsistDialog(QDialog):
         self._item      = missing_item
         self._srv_paths = srv_paths
         self._replacer  = replacer
+        self._worker: Worker | None = None
 
         self.setWindowTitle("Replace Consist")
         self.setMinimumWidth(500)
@@ -484,15 +571,12 @@ class ReplaceConsistDialog(QDialog):
         self._combo.setMinimumWidth(460)
         self._combo.setEditable(True)
         self._combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        completer = self._combo.completer()
-        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
 
         for name in self._available:
             self._combo.addItem(name)
         self._combo.setCurrentIndex(-1)
         self._combo.clearEditText()
+        make_combo_searchable(self._combo)
         layout.addWidget(self._combo)
 
         self._status_lbl = QLabel("")
@@ -503,18 +587,20 @@ class ReplaceConsistDialog(QDialog):
         btn_row = QHBoxLayout()
         self._btn_replace = QPushButton("Replace")
         self._btn_replace.setObjectName("primary")
-        close_btn = QPushButton("Close")
+        self._close_btn = QPushButton("Close")
 
         self._btn_replace.clicked.connect(self._replace)
-        close_btn.clicked.connect(self.accept)
+        self._close_btn.clicked.connect(self.accept)
 
         btn_row.addWidget(self._btn_replace)
         btn_row.addStretch()
-        btn_row.addWidget(close_btn)
+        btn_row.addWidget(self._close_btn)
         layout.addLayout(btn_row)
 
         if not self._available or not self._srv_paths:
             self._btn_replace.setEnabled(False)
+
+        self._overlay = BusyOverlay(self)
 
     def _selected(self) -> str:
         idx = self._combo.currentIndex()
@@ -524,6 +610,27 @@ class ReplaceConsistDialog(QDialog):
             return self._combo.currentText().strip()
         return self._combo.itemText(idx)
 
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        for w in (self._btn_replace, self._close_btn, self._combo):
+            w.setEnabled(not busy)
+        if busy:
+            self._overlay.start(message)
+        else:
+            self._overlay.stop()
+            if not self._available or not self._srv_paths:
+                self._btn_replace.setEnabled(False)
+
+    def closeEvent(self, event) -> None:
+        if self._worker and self._worker.isRunning():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def reject(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        super().reject()
+
     def _replace(self) -> None:
         new_name = self._selected()
         if not new_name:
@@ -531,13 +638,24 @@ class ReplaceConsistDialog(QDialog):
                 f"<span style='color:{theme.WARNING};'>Select a replacement consist first</span>"
             )
             return
-        result = self._replacer.replace_in_services(
+        self._set_busy(True, "Replacing consist reference, please wait…")
+        self._worker = Worker(lambda progress=None: self._replacer.replace_in_services(
             self._srv_paths, self._item["name"], new_name,
-        )
+        ))
+        self._worker.succeeded.connect(self._on_replace_done)
+        self._worker.error.connect(self._on_replace_error)
+        self._worker.start()
+
+    def _on_replace_done(self, result) -> None:
+        self._set_busy(False)
         color = theme.SUCCESS if result.success else theme.ERROR
         self._status_lbl.setText(f"<span style='color:{color};'>{result.message}</span>")
         if result.success:
             self._btn_replace.setEnabled(False)
+
+    def _on_replace_error(self, msg: str) -> None:
+        self._set_busy(False)
+        self._status_lbl.setText(f"<span style='color:{theme.ERROR};'>Error: {msg}</span>")
 
 
 # ── Missing Dependencies page ───────────────────────────────────────────────────
@@ -558,7 +676,9 @@ class MissingDependenciesPage(QWidget):
         self._checker      = None
         self._report: DependencyReport | None = None
         self._act_path: Path | None = None
+        self._refresh_worker: Worker | None = None
         self._build_ui()
+        self._overlay = BusyOverlay(self)
 
     def set_file_service(self, fs) -> None:
         self._file_service = fs
@@ -581,10 +701,10 @@ class MissingDependenciesPage(QWidget):
         self._title = SectionTitle("Missing Dependencies", "Every dependency the last check could not resolve")
         header_row.addWidget(self._title)
         header_row.addStretch()
-        back_btn = QPushButton("← Back to Check")
-        back_btn.setObjectName("primary")
-        back_btn.clicked.connect(self.back_requested.emit)
-        header_row.addWidget(back_btn)
+        self._back_btn = QPushButton("← Back to Check")
+        self._back_btn.setObjectName("primary")
+        self._back_btn.clicked.connect(self.back_requested.emit)
+        header_row.addWidget(self._back_btn)
         root.addLayout(header_row)
         root.addWidget(Separator())
 
@@ -711,19 +831,39 @@ class MissingDependenciesPage(QWidget):
 
     def _refresh_after_fix(self) -> None:
         """Re-run the dependency check so items that were just fixed disappear
-        from the list instead of the page showing a stale snapshot."""
+        from the list instead of the page showing a stale snapshot. Runs on a
+        background thread — a full re-check can take a few seconds and was
+        previously freezing the UI ("Not Responding") while it ran inline."""
         if not self._checker or not self._report or not self._act_path:
             return
-        try:
-            new_report = self._checker.check(self._report.route_name, self._act_path)
-        except Exception as e:
-            self.status_message.emit(f"Could not refresh after fix: {e}")
+        if self._refresh_worker and self._refresh_worker.isRunning():
             return
+
+        route_name = self._report.route_name
+        act_path = self._act_path
+        self._back_btn.setEnabled(False)
+        self._overlay.start("Refreshing dependency check, please wait…")
+
+        self._refresh_worker = Worker(
+            lambda progress=None: self._checker.check(route_name, act_path)
+        )
+        self._refresh_worker.succeeded.connect(self._on_refresh_done)
+        self._refresh_worker.error.connect(self._on_refresh_error)
+        self._refresh_worker.start()
+
+    def _on_refresh_done(self, new_report: DependencyReport) -> None:
+        self._back_btn.setEnabled(True)
+        self._overlay.stop()
         self.show_report(new_report)
         self.status_message.emit(
             f"Refreshed — {len(new_report.missing)} missing dependenc"
             f"{'y' if len(new_report.missing) == 1 else 'ies'} remaining"
         )
+
+    def _on_refresh_error(self, msg: str) -> None:
+        self._back_btn.setEnabled(True)
+        self._overlay.stop()
+        self.status_message.emit(f"Could not refresh after fix: {msg}")
 
 
 # ── Check page ────────────────────────────────────────────────────────────────
@@ -886,7 +1026,7 @@ class CheckPage(QWidget):
 
         self._worker = Worker(do_check)
         self._worker.progress.connect(self._progress.update)
-        self._worker.finished.connect(self._on_done)
+        self._worker.succeeded.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()
 

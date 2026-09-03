@@ -202,7 +202,7 @@ class InstallPage(QWidget):
 
         self._worker = Worker(do_install)
         self._worker.progress.connect(self._progress.update)
-        self._worker.finished.connect(self._on_done)
+        self._worker.succeeded.connect(self._on_done)
         self._worker.error.connect(self._on_error)
         self._worker.start()
 

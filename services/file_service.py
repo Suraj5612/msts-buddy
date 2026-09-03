@@ -103,20 +103,6 @@ def _normalize_msts_name(value: str) -> str:
     return re.sub(r"\s+", " ", cleaned).casefold()
 
 
-def _find_existing_file(directory: Path, filename: str) -> Path | None:
-    """Return the real directory entry for a filename, preserving on-disk casing."""
-    if not directory.exists():
-        return None
-    target = directory / filename
-    if not target.exists():
-        return None
-    wanted = filename.casefold()
-    for f in directory.iterdir():
-        if f.is_file() and f.name.casefold() == wanted:
-            return f
-    return target
-
-
 def _extract_name(text: str) -> str:
     """Try quoted Name, then multiword inner Name, then single-word Name."""
     return _clean_msts_value(
@@ -171,6 +157,45 @@ def _extract_all_blocks(text: str, keyword: str) -> list[str]:
 class FileService:
     def __init__(self, msts_root: str) -> None:
         self.root = Path(msts_root)
+        # Directory listing cache: dir Path -> {casefolded filename: Path}. Lookups like
+        # find_consist_file() used to re-scan the whole directory (iterdir) on every single
+        # call, which is fine for a few hundred files but turns into a severe UI freeze once
+        # a folder holds thousands of consists/stock — the same directory got rescanned once
+        # per referenced consist/engine/wagon, every time a check/fix/delete ran. Build the
+        # index once per directory and reuse it for the life of this FileService instance.
+        self._dir_cache: dict[Path, dict[str, Path]] = {}
+        self._stock_cache: dict[str, list[tuple[str, str]]] = {}
+
+    def invalidate_cache(self) -> None:
+        """Drop cached directory listings. Call after anything that adds/removes/renames
+        files under the MSTS tree (install, delete) so subsequent lookups see the change."""
+        self._dir_cache.clear()
+        self._stock_cache.clear()
+
+    def _dir_index(self, directory: Path) -> dict[str, Path]:
+        index = self._dir_cache.get(directory)
+        if index is None:
+            index = {}
+            if directory.exists():
+                for f in directory.iterdir():
+                    if f.is_file():
+                        index[f.name.casefold()] = f
+            self._dir_cache[directory] = index
+        return index
+
+    def _find_existing_file(self, directory: Path, filename: str) -> Path | None:
+        """Return the real directory entry for a filename, preserving on-disk casing."""
+        index = self._dir_index(directory)
+        hit = index.get(filename.casefold())
+        if hit is not None:
+            return hit
+        # Cache miss: the file may have appeared after the index was built (e.g. a backup
+        # restore in the same session). Fall back to a single stat rather than a full rescan.
+        target = directory / filename
+        if target.exists():
+            index[filename.casefold()] = target
+            return target
+        return None
 
     @property
     def routes_dir(self) -> Path:
@@ -219,46 +244,48 @@ class FileService:
     def get_traffic_dir(self, route_name: str) -> Path:
         return self.routes_dir / route_name / "TRAFFIC"
 
+    def _list_by_ext(self, directory: Path, ext: str) -> list[Path]:
+        return sorted(p for p in self._dir_index(directory).values() if p.suffix.lower() == ext)
+
     def list_activity_files(self, route_name: str) -> list[Path]:
-        d = self.get_activities_dir(route_name)
-        return sorted(d.glob("*.act")) if d.exists() else []
+        return self._list_by_ext(self.get_activities_dir(route_name), ".act")
 
     def list_service_files(self, route_name: str) -> list[Path]:
-        d = self.get_services_dir(route_name)
-        return sorted(d.glob("*.srv")) if d.exists() else []
+        return self._list_by_ext(self.get_services_dir(route_name), ".srv")
 
     def list_path_files(self, route_name: str) -> list[Path]:
-        d = self.get_paths_dir(route_name)
-        return sorted(d.glob("*.pat")) if d.exists() else []
+        return self._list_by_ext(self.get_paths_dir(route_name), ".pat")
 
     def list_traffic_files(self, route_name: str) -> list[Path]:
-        d = self.get_traffic_dir(route_name)
-        return sorted(d.glob("*.trf")) if d.exists() else []
+        return self._list_by_ext(self.get_traffic_dir(route_name), ".trf")
 
     def list_consist_files(self) -> list[Path]:
-        return sorted(self.consists_dir.glob("*.con")) if self.consists_dir.exists() else []
+        return self._list_by_ext(self.consists_dir, ".con")
+
+    def _list_all_stock(self, ext: str) -> list[tuple[str, str]]:
+        """Return (name, folder) for every `ext` file in TRAINSET, sorted by name.
+        Cached — TRAINSET can hold thousands of stock folders, and this is re-run
+        every time the Fix Stock dialog is opened, which used to mean a full
+        re-scan of the entire folder tree per dialog open."""
+        cached = self._stock_cache.get(ext)
+        if cached is not None:
+            return cached
+        result: list[tuple[str, str]] = []
+        if self.trainset_dir.exists():
+            for folder in sorted(self.trainset_dir.iterdir()):
+                if folder.is_dir():
+                    for f in sorted(folder.glob(f"*.{ext}")):
+                        result.append((f.stem, folder.name))
+        self._stock_cache[ext] = result
+        return result
 
     def list_all_engines(self) -> list[tuple[str, str]]:
         """Return (name, folder) for every .eng file in TRAINSET, sorted by name."""
-        result: list[tuple[str, str]] = []
-        if not self.trainset_dir.exists():
-            return result
-        for folder in sorted(self.trainset_dir.iterdir()):
-            if folder.is_dir():
-                for f in sorted(folder.glob("*.eng")):
-                    result.append((f.stem, folder.name))
-        return result
+        return self._list_all_stock("eng")
 
     def list_all_wagons(self) -> list[tuple[str, str]]:
         """Return (name, folder) for every .wag file in TRAINSET, sorted by name."""
-        result: list[tuple[str, str]] = []
-        if not self.trainset_dir.exists():
-            return result
-        for folder in sorted(self.trainset_dir.iterdir()):
-            if folder.is_dir():
-                for f in sorted(folder.glob("*.wag")):
-                    result.append((f.stem, folder.name))
-        return result
+        return self._list_all_stock("wag")
 
     def get_consist_names(self) -> list[str]:
         return [f.stem for f in self.list_consist_files()]
@@ -269,7 +296,7 @@ class FileService:
     def find_consist_file(self, name: str) -> Path | None:
         clean_name = _clean_msts_value(name)
         for candidate in dict.fromkeys((name, clean_name)):
-            found = _find_existing_file(self.consists_dir, f"{candidate}.con")
+            found = self._find_existing_file(self.consists_dir, f"{candidate}.con")
             if found:
                 return found
         wanted = _normalize_msts_name(clean_name)
@@ -282,7 +309,7 @@ class FileService:
         clean_path_id = _clean_msts_value(path_id)
         paths_dir = self.get_paths_dir(route_name)
         for candidate in dict.fromkeys((path_id, clean_path_id)):
-            found = _find_existing_file(paths_dir, f"{candidate}.pat")
+            found = self._find_existing_file(paths_dir, f"{candidate}.pat")
             if found:
                 return found
         wanted = _normalize_msts_name(clean_path_id)
@@ -295,7 +322,7 @@ class FileService:
         clean_name = _clean_msts_value(name)
         services_dir = self.get_services_dir(route_name)
         for candidate in dict.fromkeys((name, clean_name)):
-            found = _find_existing_file(services_dir, f"{candidate}.srv")
+            found = self._find_existing_file(services_dir, f"{candidate}.srv")
             if found:
                 return found
         wanted = _normalize_msts_name(clean_name)
@@ -308,7 +335,7 @@ class FileService:
         clean_name = _clean_msts_value(name)
         traffic_dir = self.get_traffic_dir(route_name)
         for candidate in dict.fromkeys((name, clean_name)):
-            found = _find_existing_file(traffic_dir, f"{candidate}.trf")
+            found = self._find_existing_file(traffic_dir, f"{candidate}.trf")
             if found:
                 return found
         wanted = _normalize_msts_name(clean_name)

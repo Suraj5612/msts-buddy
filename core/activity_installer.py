@@ -149,6 +149,8 @@ class ActivityInstaller:
                 except OSError as e:
                     result.errors.append(f"{src.name}: {e}")
 
+        if result.installed_files:
+            self._fs.invalidate_cache()
         result.success = len(result.installed_files) > 0
         result.route_name = route_name
         result.message = (

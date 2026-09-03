@@ -1,12 +1,56 @@
 from __future__ import annotations
 """Reusable widgets shared across pages."""
-from PySide6.QtCore import Qt, Signal, QThread
+from PySide6.QtCore import Qt, Signal, QThread, QEvent, QSortFilterProxyModel
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QProgressBar,
-    QPushButton, QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QComboBox, QCompleter, QFrame, QHBoxLayout,
+    QLabel, QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 from typing import Callable
 from ui import theme
+
+
+# Role used to hold the plain searchable text for a combo item, when it
+# differs from the item's display text (e.g. display shows "NAME  (folder)"
+# but search should only match NAME, not the folder in parentheses).
+COMBO_SEARCH_ROLE = Qt.ItemDataRole.UserRole + 100
+
+
+def make_combo_searchable(combo: QComboBox, visible_rows: int = 12, search_role: int | None = None) -> QCompleter:
+    """Wire an editable QComboBox so typing filters items by substring
+    anywhere in the text (not just from the start), with a taller popup
+    that scrolls normally with the mouse wheel instead of needing the
+    cursor dragged to the bottom edge to auto-scroll.
+
+    QComboBox's own built-in completer only honours setFilterMode()
+    reliably for prefix matches, so we swap in an explicit
+    QSortFilterProxyModel + UnfilteredPopupCompletion, the standard
+    Qt pattern for "contains" search-as-you-type on a combo box.
+
+    Pass `search_role=COMBO_SEARCH_ROLE` when items were populated with a
+    COMBO_SEARCH_ROLE data value (via combo.setItemData) to filter against
+    that instead of the item's visible display text.
+    """
+    proxy = QSortFilterProxyModel(combo)
+    proxy.setSourceModel(combo.model())
+    proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    if search_role is not None:
+        proxy.setFilterRole(search_role)
+
+    completer = QCompleter(proxy, combo)
+    completer.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+    completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    combo.setCompleter(completer)
+
+    popup = completer.popup()
+    row_height = popup.fontMetrics().height() + 10
+    popup.setMinimumHeight(row_height * visible_rows)
+    popup.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+
+    if combo.lineEdit() is not None:
+        combo.lineEdit().textEdited.connect(proxy.setFilterFixedString)
+
+    combo.setMaxVisibleItems(visible_rows)
+    return completer
 
 
 class SectionTitle(QWidget):
@@ -136,10 +180,35 @@ class InfoBar(QWidget):
 
 
 class Worker(QThread):
-    """Generic thread worker for long operations."""
+    """Generic thread worker for long operations.
+
+    NOTE: the result signal is deliberately named `succeeded`, not `finished`
+    — QThread already defines a no-args `finished` signal that its own C++
+    internals rely on to track thread completion/teardown. Redefining
+    `finished` with a different signature shadows that signal, which is a
+    known source of crashes when multiple Worker instances are created in
+    quick succession (e.g. one operation kicking off another right after).
+
+    Lifecycle note: every page stores its Worker in a single `self._worker`
+    attribute, which gets overwritten (or dropped when the owning dialog
+    closes) as soon as the next operation starts. If that was the *only*
+    reference, Python's refcounting can destroy the QThread wrapper the
+    instant it drops to zero — and if that happens in the brief window
+    between the worker thread's `run()` returning and Qt fully marking the
+    native thread as stopped, PySide aborts the process with "QThread:
+    Destroyed while thread is running". That is the most likely cause of the
+    app crashing after a few Fix/Replace actions in a row, and it gets more
+    likely the longer each operation takes (e.g. scanning thousands of
+    consists), since there's more chance of two Workers overlapping in
+    memory. `_active` keeps every Worker alive — independent of whatever the
+    caller does with its own reference — until its `finished` signal proves
+    the underlying thread has actually stopped, which is the safe point to
+    let it go."""
     progress = Signal(int, str)
-    finished = Signal(object)
+    succeeded = Signal(object)
     error = Signal(str)
+
+    _active: set["Worker"] = set()
 
     def __init__(self, func: Callable, *args, **kwargs) -> None:
         super().__init__()
@@ -147,9 +216,64 @@ class Worker(QThread):
         self._args = args
         self._kwargs = kwargs
 
+    def start(self, *args, **kwargs) -> None:
+        Worker._active.add(self)
+        self.finished.connect(lambda: Worker._active.discard(self))
+        super().start(*args, **kwargs)
+
     def run(self) -> None:
         try:
             result = self._func(*self._args, progress=self.progress.emit, **self._kwargs)
-            self.finished.emit(result)
+            self.succeeded.emit(result)
         except Exception as e:
             self.error.emit(str(e))
+
+
+class BusyOverlay(QWidget):
+    """Translucent 'please wait' overlay covering its parent widget while a
+    background operation runs. Also swaps in the app-wide wait cursor so
+    the whole window reads as busy, not just this widget."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setStyleSheet("background-color: rgba(10, 10, 14, 165);")
+        lay = QVBoxLayout(self)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.setSpacing(10)
+
+        self._label = QLabel("Please wait…")
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._label.setStyleSheet(
+            "color: #ffffff; font-size: 14px; font-weight: 600; background: transparent;"
+        )
+        bar = QProgressBar()
+        bar.setRange(0, 0)  # indeterminate
+        bar.setTextVisible(False)
+        bar.setFixedWidth(220)
+
+        lay.addWidget(self._label)
+        lay.addWidget(bar)
+
+        parent.installEventFilter(self)
+        self._cursor_set = False
+        self.hide()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.parent() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(self.parent().rect())
+        return super().eventFilter(obj, event)
+
+    def start(self, message: str = "Please wait…") -> None:
+        self._label.setText(message)
+        self.setGeometry(self.parent().rect())
+        self.raise_()
+        self.show()
+        if not self._cursor_set:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            self._cursor_set = True
+
+    def stop(self) -> None:
+        self.hide()
+        if self._cursor_set:
+            QApplication.restoreOverrideCursor()
+            self._cursor_set = False

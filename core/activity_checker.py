@@ -136,6 +136,19 @@ class TrainDependency:
 
 
 @dataclass
+class StaticConsistDependency:
+    """A consist placed directly in the activity's world (ActivityObject /
+    WagonsList) — idle rolling stock with no Service_Definition, so it never
+    shows up via the player/AI train chain."""
+    label: str            # "Static Consist — <name>"
+    consist: ConsistInfo
+
+    @property
+    def status(self) -> CheckStatus:
+        return self.consist.status
+
+
+@dataclass
 class TrafficDependency:
     name: str
     trf_path: Path | None
@@ -161,6 +174,7 @@ class DependencyReport:
     ai_trains: list[TrainDependency]
     traffic: list[TrafficDependency]
     missing: list[dict]   # accumulated {type, name} per idea.txt
+    static_consists: list[StaticConsistDependency] = field(default_factory=list)
 
     # ── Aggregates ────────────────────────────────────────────────────────
 
@@ -186,6 +200,9 @@ class DependencyReport:
                 return 2
             if svc.path and not svc.path.found:
                 return 2
+        for sc in self.static_consists:
+            if sc.status != CheckStatus.PASSED:
+                return 2
         if self.missing:
             return 2
         return best
@@ -204,6 +221,10 @@ class DependencyReport:
                 c[svc.path.status.value] += 1
         for tr in self.traffic:
             c[tr.status.value] += 1
+        for sc in self.static_consists:
+            c[sc.status.value] += 1
+            for s in sc.consist.stock:
+                c[s.status.value] += 1
         return c
 
     def to_text(self) -> str:
@@ -251,6 +272,18 @@ class DependencyReport:
             lines.append("\n── Traffic " + "─" * 59)
             for tr in self.traffic:
                 lines.append(f"  {_mark(tr.status)}  {tr.name:<34}  {tr.filename}")
+
+        if self.static_consists:
+            lines.append("\n── Static Consists " + "─" * 51)
+            for sc in self.static_consists:
+                con = sc.consist
+                lines.append(f"  {_mark(con.status)}  Consist : {con.name:<30}  {con.filename}")
+                if con.found:
+                    for s in con.stock:
+                        lines.append(
+                            f"       {_mark(s.status)}  {s.kind:<7}: "
+                            f"{s.name} ({s.folder})  →  {s.filename}"
+                        )
 
         if self.missing:
             lines.append("\n── Missing Dependencies " + "─" * 47)
@@ -424,6 +457,19 @@ class ActivityParser:
                 })
             log.debug("Inline AI services: %d", len(ai_services))
 
+        # ── Static consists (ActivityObject / WagonsList) ────────────────
+        # Idle rolling stock placed directly in the world, referencing a
+        # consist by name but with no Service_Definition of its own — so it
+        # never surfaces via the player/AI train chain above.
+        static_consists: list[str] = []
+        for obj_block in _extract_all_blocks(text, "ActivityObject"):
+            if not _re.search(r'\bObjectType\s*\(\s*WagonsList\s*\)', obj_block, _re.IGNORECASE):
+                continue
+            m = _re.search(r'\bTrainCfg\s*\(\s*"([^"]+)"', obj_block, _re.IGNORECASE)
+            if m:
+                static_consists.append(m.group(1).strip())
+        log.debug("Static consists (%d): %s", len(static_consists), static_consists[:5])
+
         return {
             "activity_name":    act_name,
             "player_service":   player_service,
@@ -431,6 +477,7 @@ class ActivityParser:
             "player_path":      player_path,
             "traffic_services": list(dict.fromkeys(traffic_services)),
             "ai_services":      ai_services,
+            "static_consists":  list(dict.fromkeys(static_consists)),
         }
 
 
@@ -598,6 +645,29 @@ class DependencyResolver:
                 missing=missing,
             ))
 
+        # ── Static consists (idle rolling stock placed directly in the world) ─
+        static_consists: list[StaticConsistDependency] = []
+        sc_names = parsed["static_consists"]
+        total_sc = len(sc_names)
+        for idx, name in enumerate(sc_names):
+            pct = 85 + int(10 * idx / max(total_sc, 1))
+            _prog(pct, f"Resolving static consist: {name}...")
+            con = self._con_p.resolve(name)
+            if not con.found:
+                missing.append({"type": "missing_consist", "name": name})
+                log.warning("Missing static consist: %s", name)
+            else:
+                for s in con.missing_stock:
+                    missing.append({
+                        "type": f"missing_{s.kind.lower()}",
+                        "name": s.filename,
+                        "consist": name,
+                        "stock_name": s.name,
+                        "stock_folder": s.folder,
+                    })
+                    log.warning("Missing %s: %s in %s (static consist)", s.kind.lower(), s.name, s.folder)
+            static_consists.append(StaticConsistDependency(label=f"Static Consist — {name}", consist=con))
+
         report = DependencyReport(
             activity_name=act_name,
             route_name=self._route,
@@ -605,6 +675,7 @@ class DependencyResolver:
             ai_trains=ai_trains,
             traffic=[],   # traffic is folded into ai_trains above
             missing=missing,
+            static_consists=static_consists,
         )
         c = report.counts()
         _prog(100,
