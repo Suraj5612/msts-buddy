@@ -29,3 +29,24 @@ class Consist:
     @property
     def stem(self) -> str:
         return self.file_path.stem
+
+
+@dataclass
+class StockEntry:
+    """One engine or wagon inside a consist, in the file's true (interleaved)
+    order — unlike Consist.engines/wagons, which are two flat, order-losing
+    lists. Used by the consist editor, which needs to preserve/edit train
+    order, UiD, and Flip (direction) when writing a .con file back out."""
+    kind: str                  # "Engine" or "Wagon"
+    name: str
+    folder: str
+    uid: int | None = None     # None => new entry; writer assigns on save
+    flip: bool = False         # wagons only
+
+
+@dataclass
+class OrderedConsist:
+    name: str
+    file_path: Path
+    entries: list[StockEntry] = field(default_factory=list)
+    parse_error: str = ""      # non-empty => entries is NOT a reliable "0 stock" result

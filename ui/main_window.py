@@ -17,11 +17,14 @@ from core.activity_packager import ActivityPackager
 from core.consist_replacer import ConsistReplacer
 from core.activity_deleter import ActivityDeleter
 from core.stock_fixer import StockFixer
+from core.consist_editor import ConsistEditor
 
 from ui.sidebar import Sidebar
 from ui.dashboard_page import DashboardPage
 from ui.install_page import InstallPage
 from ui.check_page import CheckPage, MissingDependenciesPage
+from ui.consist_editor_page import ConsistEditorPage
+from ui.new_consist_page import NewConsistPage
 from ui.package_page import PackagePage
 from ui.delete_page import DeletePage
 from ui.backup_page import BackupPage
@@ -72,6 +75,8 @@ class MainWindow(QMainWindow):
             ("install", InstallPage),
             ("check", CheckPage),
             ("missing", MissingDependenciesPage),
+            ("consist_editor", ConsistEditorPage),
+            ("new_consist", NewConsistPage),
             ("package", PackagePage),
             ("delete", DeletePage),
             ("backup", BackupPage),
@@ -113,6 +118,15 @@ class MainWindow(QMainWindow):
         check_page.show_missing_requested.connect(self._on_show_missing)
         missing_page.back_requested.connect(lambda: self._navigate("check"))
 
+        # Check Activity → Edit Consists page navigation
+        consist_editor_page: ConsistEditorPage = self._pages["consist_editor"]  # type: ignore
+        check_page.edit_consists_requested.connect(self._on_edit_consists)
+        consist_editor_page.back_requested.connect(lambda: self._navigate("check"))
+
+        # New Consist page navigation
+        new_consist_page: NewConsistPage = self._pages["new_consist"]  # type: ignore
+        new_consist_page.back_requested.connect(lambda: self._navigate("dashboard"))
+
     def _rebuild_services(self) -> None:
         if self._settings.is_configured():
             root = self._settings.get_msts_root()
@@ -147,6 +161,15 @@ class MainWindow(QMainWindow):
         missing_page.set_replacer(replacer)
         missing_page.set_checker(checker)
 
+        consist_editor_page: ConsistEditorPage = self._pages["consist_editor"]  # type: ignore
+        consist_editor = ConsistEditor(self._fs, self._backup_svc, self._logger)
+        consist_editor_page.set_file_service(self._fs)
+        consist_editor_page.set_consist_editor(consist_editor)
+
+        new_consist_page: NewConsistPage = self._pages["new_consist"]  # type: ignore
+        new_consist_page.set_file_service(self._fs)
+        new_consist_page.set_consist_editor(consist_editor)
+
         package_page: PackagePage = self._pages["package"]  # type: ignore
         packager = ActivityPackager(self._fs, self._logger)
         package_page.set_packager(packager)
@@ -180,6 +203,11 @@ class MainWindow(QMainWindow):
         missing_page: MissingDependenciesPage = self._pages["missing"]  # type: ignore
         missing_page.show_report(report, act_path)
         self._navigate("missing")
+
+    def _on_edit_consists(self, report, act_path) -> None:
+        consist_editor_page: ConsistEditorPage = self._pages["consist_editor"]  # type: ignore
+        consist_editor_page.show_report(report, act_path)
+        self._navigate("consist_editor")
 
     def _on_settings_saved(self) -> None:
         self._rebuild_services()

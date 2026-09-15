@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Iterator
 
 from models.activity import Activity
-from models.consist import Consist, EngineRef, WagonRef
+from models.consist import Consist, EngineRef, WagonRef, OrderedConsist, StockEntry
 from models.route import Route
 
 
@@ -112,11 +112,13 @@ def _extract_name(text: str) -> str:
     )
 
 
-def _extract_block(text: str, keyword: str) -> str:
-    """Return the inner content of the first `keyword ( ... )` block, tracking nested parens."""
+def _find_block_span(text: str, keyword: str) -> tuple[int, int] | None:
+    """Return (inner_start, inner_end) offsets of the first `keyword ( ... )`
+    block, tracking nested parens — same walk as _extract_block, but returns
+    positions instead of a substring so callers can splice the original text."""
     m = re.search(rf'\b{re.escape(keyword)}\s*\(', text, re.IGNORECASE)
     if not m:
-        return ""
+        return None
     start = m.end()
     depth = 1
     i = start
@@ -126,7 +128,13 @@ def _extract_block(text: str, keyword: str) -> str:
         elif text[i] == ")":
             depth -= 1
         i += 1
-    return text[start : i - 1] if depth == 0 else ""
+    return (start, i - 1) if depth == 0 else None
+
+
+def _extract_block(text: str, keyword: str) -> str:
+    """Return the inner content of the first `keyword ( ... )` block, tracking nested parens."""
+    span = _find_block_span(text, keyword)
+    return text[span[0]:span[1]] if span else ""
 
 
 def _extract_all_blocks(text: str, keyword: str) -> list[str]:
@@ -152,6 +160,58 @@ def _extract_all_blocks(text: str, keyword: str) -> list[str]:
         else:
             break
     return blocks
+
+
+def _iter_ordered_stock_blocks(text: str) -> list[tuple[str, int, int]]:
+    """Return (keyword, block_start, block_end) for every top-level
+    Engine(...)/Wagon(...) block in `text`, in file order — block_start/end
+    span the WHOLE `Keyword ( ... )` text (keyword included), not just the
+    inner content, so callers can splice the original string directly.
+
+    Unlike _parse_stock_refs (which is called once per keyword and so loses
+    the true interleaved engine/wagon order), this scans for either keyword
+    in one pass and keeps encounter order — needed to preserve/edit a
+    consist's real train order."""
+    blocks: list[tuple[str, int, int]] = []
+    for m in re.finditer(r'\b(Engine|Wagon)\s*\(', text, re.IGNORECASE):
+        keyword = m.group(1)
+        depth = 1
+        i = m.end()
+        while i < len(text) and depth > 0:
+            if text[i] == "(":
+                depth += 1
+            elif text[i] == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            blocks.append((keyword, m.start(), i))
+    return blocks
+
+
+def _quoted_if_needed(value: str) -> str:
+    """MSTS only requires quoting a token that contains whitespace."""
+    return f'"{value}"' if re.search(r'\s', value) else value
+
+
+def _render_stock_block(entry: StockEntry, uid: int, eol: str) -> str:
+    """Render one Engine/Wagon block at the indentation used by real .con
+    files (2 tabs for the block, 3 for its fields)."""
+    name = _quoted_if_needed(entry.name)
+    folder = _quoted_if_needed(entry.folder)
+    if entry.kind == "Engine":
+        lines = [
+            "\t\tEngine (",
+            f"\t\t\tEngineData ( {name} {folder} )",
+            f"\t\t\tUiD ( {uid} )",
+            "\t\t)",
+        ]
+    else:
+        lines = ["\t\tWagon (", f"\t\t\tWagonData ( {name} {folder} )"]
+        if entry.flip:
+            lines.append("\t\t\tFlip ( )")
+        lines.append(f"\t\t\tUiD ( {uid} )")
+        lines.append("\t\t)")
+    return eol.join(lines)
 
 
 class FileService:
@@ -431,6 +491,143 @@ class FileService:
         engines = [EngineRef(name=n, folder=f) for n, f in _parse_stock_refs(text, "EngineData")]
         wagons = [WagonRef(name=n, folder=f) for n, f in _parse_stock_refs(text, "WagonData")]
         return Consist(name=name, file_path=file_path, engines=engines, wagons=wagons)
+
+    def parse_consist_ordered(self, file_path: Path) -> OrderedConsist:
+        """Like parse_consist, but preserves the consist's true file order
+        (engines and wagons are interleaved on disk) plus each entry's UiD
+        and Flip (direction) — needed to edit a consist without corrupting
+        train order or resetting facing direction. Degrades gracefully (like
+        parse_consist) rather than raising; callers should check
+        `parse_error` before treating an empty result as "0 stock"."""
+        text, _encoding = _read_msts_file_with_encoding(file_path)
+        if not text:
+            return OrderedConsist(
+                name=file_path.stem, file_path=file_path,
+                parse_error="Could not read or decode file",
+            )
+
+        name = _extract_name(text) or file_path.stem
+        cfg = _extract_block(text, "TrainCfg")
+        if not cfg:
+            return OrderedConsist(
+                name=name, file_path=file_path,
+                parse_error="No TrainCfg block found — file may be malformed",
+            )
+
+        entries: list[StockEntry] = []
+        for keyword, start, end in _iter_ordered_stock_blocks(cfg):
+            block_text = cfg[start:end]
+            kind = "Engine" if keyword.lower() == "engine" else "Wagon"
+            refs = _parse_stock_refs(block_text, "EngineData" if kind == "Engine" else "WagonData")
+            if not refs:
+                continue
+            stock_name, stock_folder = refs[0]
+            uid_str = _extract_value(block_text, "UiD")
+            uid = int(uid_str) if uid_str.lstrip("-").isdigit() else None
+            flip = bool(re.search(r'\bFlip\s*\(\s*\)', block_text, re.IGNORECASE))
+            entries.append(StockEntry(kind=kind, name=stock_name, folder=stock_folder, uid=uid, flip=flip))
+
+        return OrderedConsist(name=name, file_path=file_path, entries=entries)
+
+    def write_consist_stock(self, con_path: Path, entries: list[StockEntry]) -> None:
+        """Regenerate the Engine/Wagon block sequence inside a .con file's
+        TrainCfg, leaving everything else — the SIMISA signature line,
+        Name/Serial/MaxVelocity/Durability — byte-identical. Raises
+        ValueError if the file can't be read/decoded or has no TrainCfg
+        block; callers are expected to have already confirmed the consist
+        parses (see parse_consist_ordered) before offering to save it."""
+        text, encoding = _read_msts_file_with_encoding(con_path)
+        if not text:
+            raise ValueError(f"Could not read or decode {con_path.name}")
+
+        span = _find_block_span(text, "TrainCfg")
+        if not span:
+            raise ValueError(f"No TrainCfg block found in {con_path.name}")
+        cfg_start, cfg_end = span
+
+        blocks = _iter_ordered_stock_blocks(text[cfg_start:cfg_end])
+        if blocks:
+            region_start = cfg_start + blocks[0][1]
+            # Absorb the original indentation preceding the first block so
+            # our own generated indentation replaces it instead of stacking
+            # on top of it.
+            while region_start > 0 and text[region_start - 1] in (" ", "\t"):
+                region_start -= 1
+            region_end = cfg_start + blocks[-1][2]
+            prefix = suffix = ""
+        else:
+            # No existing stock blocks (unusual, but don't crash) — insert
+            # right before TrainCfg's closing paren.
+            region_start = region_end = cfg_end
+            eol_probe = "\r\n" if "\r\n" in text else "\n"
+            prefix = suffix = eol_probe
+
+        next_uid = max([e.uid for e in entries if e.uid is not None and e.uid >= 0], default=-1) + 1
+        assigned: list[int] = []
+        for e in entries:
+            if e.uid is None or e.uid < 0:
+                assigned.append(next_uid)
+                next_uid += 1
+            else:
+                assigned.append(e.uid)
+
+        eol = "\r\n" if "\r\n" in text else "\n"
+        generated = prefix + eol.join(
+            _render_stock_block(e, uid, eol) for e, uid in zip(entries, assigned)
+        ) + suffix
+
+        new_text = text[:region_start] + generated + text[region_end:]
+
+        # Best-effort NextWagonUID patch — MSTS/Open Rails treats it as a
+        # hint, not a validated value, so skip silently if it's absent.
+        max_uid = max(assigned, default=-1)
+        new_text = re.sub(
+            r'(\bNextWagonUID\s*\(\s*)\d+(\s*\))',
+            lambda m: f"{m.group(1)}{max_uid + 1}{m.group(2)}",
+            new_text, count=1, flags=re.IGNORECASE,
+        )
+
+        con_path.write_text(new_text, encoding=encoding)
+
+    def create_consist_file(self, name: str, display_name: str, entries: list[StockEntry]) -> Path:
+        """Create a brand-new .con file in TRAINS\\CONSISTS from scratch, in
+        the same UTF-16 LE text format real MSTS/TSRE-written consists use.
+        `name` becomes the .con file's stem — what other files reference via
+        Train_Config — while `display_name` becomes the in-game Name field.
+        Raises ValueError if `name` is empty or a consist with that filename
+        already exists."""
+        safe_name = _INVALID_FILENAME_CHARS_RE.sub("-", (name or "").strip()).strip()
+        if not safe_name:
+            raise ValueError("Consist name is required")
+
+        self.consists_dir.mkdir(parents=True, exist_ok=True)
+        con_path = self.consists_dir / f"{safe_name}.con"
+        if con_path.exists():
+            raise ValueError(f'A consist named "{safe_name}" already exists')
+
+        display = (display_name or "").strip() or safe_name
+        eol = "\r\n"
+
+        assigned = list(range(len(entries)))
+        stock_lines = eol.join(_render_stock_block(e, uid, eol) for e, uid in zip(entries, assigned))
+
+        lines = [
+            "SIMISA@@@@@@@@@@JINX0D0t______",
+            "",
+            "Train (",
+            f'\tTrainCfg ( "{safe_name}"',
+            f'\t\tName ( "{display}" )',
+            "\t\tSerial ( 1 )",
+            "\t\tMaxVelocity ( 44.44400 0.49000 )",
+            f"\t\tNextWagonUID ( {len(entries)} )",
+            "\t\tDurability ( 1.00000 )",
+        ]
+        if stock_lines:
+            lines.append(stock_lines)
+        lines += ["\t)", ")", ""]
+
+        con_path.write_text(eol.join(lines), encoding="utf-16")
+        return con_path
 
     # ── File type detection (for installer) ──────────────────────────────
 

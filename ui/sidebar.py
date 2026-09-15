@@ -7,14 +7,15 @@ from PySide6.QtWidgets import (
 from ui import theme
 
 NAV_ITEMS = [
-    ("dashboard",  "⊞",  "Dashboard"),
-    ("install",    "⬇",  "Install Activity"),
-    ("check",      "✓",  "Check Activity"),
-    ("package",    "📦", "Package Activity"),
-    ("delete",     "✕",  "Delete Items"),
-    ("backup",     "⟳",  "Backup Manager"),
-    ("support",    "❓", "Support"),
-    ("settings",   "⚙",  "Settings"),
+    ("dashboard",    "⊞",  "Dashboard"),
+    ("install",      "⬇",  "Install Activity"),
+    ("check",        "✓",  "Check Activity"),
+    ("new_consist",  "➕", "New Consist"),
+    ("package",      "📦", "Package Activity"),
+    ("delete",       "✕",  "Delete Items"),
+    ("backup",       "⟳",  "Backup Manager"),
+    ("support",      "❓", "Support"),
+    ("settings",     "⚙",  "Settings"),
 ]
 
 

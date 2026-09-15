@@ -4,6 +4,7 @@ from .activity_packager import ActivityPackager
 from .consist_replacer import ConsistReplacer, BrokenActivity
 from .activity_deleter import ActivityDeleter
 from .stock_fixer import StockFixer, FixResult
+from .consist_editor import ConsistEditor, ConsistEditResult
 
 __all__ = [
     "ActivityInstaller", "InstallResult",
@@ -12,4 +13,5 @@ __all__ = [
     "ConsistReplacer", "BrokenActivity",
     "ActivityDeleter",
     "StockFixer", "FixResult",
+    "ConsistEditor", "ConsistEditResult",
 ]

@@ -871,6 +871,7 @@ class MissingDependenciesPage(QWidget):
 class CheckPage(QWidget):
     status_message = Signal(str)
     show_missing_requested = Signal(object, object)  # DependencyReport, act_path
+    edit_consists_requested = Signal(object, object)  # DependencyReport, act_path
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -930,6 +931,10 @@ class CheckPage(QWidget):
         self._missing_btn.setEnabled(False)
         self._missing_btn.clicked.connect(self._show_missing_page)
 
+        self._edit_consists_btn = QPushButton("Edit Consists")
+        self._edit_consists_btn.setEnabled(False)
+        self._edit_consists_btn.clicked.connect(self._edit_consists)
+
         sel.addWidget(QLabel("Route:"))
         sel.addWidget(self._route_cb)
         sel.addSpacing(8)
@@ -938,6 +943,7 @@ class CheckPage(QWidget):
         sel.addStretch()
         sel.addWidget(self._check_btn)
         sel.addWidget(self._missing_btn)
+        sel.addWidget(self._edit_consists_btn)
         sel.addWidget(self._export_btn)
         root.addLayout(sel)
 
@@ -1014,6 +1020,7 @@ class CheckPage(QWidget):
         self._raw_btn.setEnabled(False)
         self._missing_btn.setEnabled(False)
         self._missing_btn.setText("View Missing")
+        self._edit_consists_btn.setEnabled(False)
         self._tree.clear()
         self._log_panel.clear()
         self._summary.reset()
@@ -1040,6 +1047,7 @@ class CheckPage(QWidget):
         self._missing_btn.setText(
             f"View Missing ({len(report.missing)})" if report.missing else "View Missing"
         )
+        self._edit_consists_btn.setEnabled(True)
 
         self._summary.update_report(report)
         build_dependency_tree(self._tree, report)
@@ -1061,6 +1069,11 @@ class CheckPage(QWidget):
         if not self._report or not self._report.missing:
             return
         self.show_missing_requested.emit(self._report, self._act_path)
+
+    def _edit_consists(self) -> None:
+        if not self._report:
+            return
+        self.edit_consists_requested.emit(self._report, self._act_path)
 
     def _show_raw_block(self) -> None:
         """Dump the raw Player_Service_Definition and Traffic_Definition blocks into the log panel."""
