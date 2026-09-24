@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -45,6 +46,40 @@ def _classify_traction(name: str, folder: str) -> str:
     if any(tok in text for tok in _ELECTRIC_TOKENS):
         return "Electric"
     return "Other"
+
+
+# Matches a specific class code, e.g. WAP7, WAG9, WDM3A, WCAM3 — the prefix
+# tokens above followed by a number and optional trailing letters.
+_LOCO_CLASS_RE = re.compile(
+    r"\b(" + "|".join(sorted(_DIESEL_TOKENS + _ELECTRIC_TOKENS, key=len, reverse=True)) + r")-?(\d+[A-Z]*)\b"
+)
+
+
+def _extract_loco_class(name: str, folder: str) -> str:
+    """Pull the specific class code (WAP7, WAG9, ...) out of the engine's
+    name/folder text, when present. The folder is checked first since it's
+    usually the more reliable of the two — modded/renamed content often
+    keeps a sensible folder name even when the internal engine name is
+    cryptic."""
+    for text in (folder, name):
+        # Underscores count as word characters, so "WAG9_HC" wouldn't match
+        # the trailing \b boundary otherwise — normalize them to spaces first.
+        normalized = (text or "").upper().replace("_", " ")
+        match = _LOCO_CLASS_RE.search(normalized)
+        if match:
+            return f"{match.group(1)}{match.group(2)}"
+    return ""
+
+
+def _loco_type_label(name: str, folder: str) -> str:
+    """User-facing loco type: the specific class if one can be found in the
+    name/folder (WAP7, WAG9, ...), else just the broad Electric/Diesel/Other
+    traction category."""
+    loco_class = _extract_loco_class(name, folder)
+    category = _classify_traction(name, folder)
+    if loco_class:
+        return f"{loco_class} ({category})" if category != "Other" else loco_class
+    return category
 
 
 # ── Summary bar ───────────────────────────────────────────────────────────────
@@ -224,8 +259,8 @@ def _add_static_consist_rows(parent: QTreeWidgetItem, sc: StaticConsistDependenc
     _col(row, 1, _badge(sc.status), _COLOR[sc.status])
     _col(row, 2, con.filename)
     _col(row, 3,
-         "" if con.found else "Consist not found in TRAINS\\CONSISTS",
-         theme.ERROR if not con.found else None)
+         f"{len(con.missing_stock)} stock item(s) missing from TRAINSET" if con.missing_stock else "",
+         theme.ERROR if con.missing_stock else None)
     row.setFont(0, _bold_font())
     parent.addChild(row)
 
@@ -293,6 +328,18 @@ class FixStockDialog(QDialog):
         self._fixer  = stock_fixer
         self._kind   = "engine" if missing_item["type"] == "missing_engine" else "wagon"
         self._worker: Worker | None = None
+        # Traction type (Electric/Diesel/Other) of the missing loco, guessed from its
+        # name/folder — shown so the user knows what kind of replacement to pick, and
+        # used to pre-filter the replacement list below. Only meaningful for engines;
+        # ordinary freight/passenger wagons aren't diesel/electric.
+        self._traction = (
+            _classify_traction(missing_item.get("stock_name", ""), missing_item.get("stock_folder", ""))
+            if self._kind == "engine" else ""
+        )
+        self._loco_type_label = (
+            _loco_type_label(missing_item.get("stock_name", ""), missing_item.get("stock_folder", ""))
+            if self._kind == "engine" else ""
+        )
 
         self.setWindowTitle("Fix Missing Stock")
         self.setMinimumWidth(500)
@@ -317,13 +364,24 @@ class FixStockDialog(QDialog):
         )
         missing_lbl.setTextFormat(Qt.TextFormat.RichText)
 
+        self._act_path = Path(missing_item["act_path"]) if missing_item.get("act_path") else None
+        consist_where = (
+            f"{missing_item['consist']} (static, inline in {self._act_path.name})"
+            if self._act_path else f"{missing_item['consist']}.con"
+        )
         consist_lbl = QLabel(
             f"In consist: "
-            f"<span style='color:{theme.TEXT_MUTED};'>{missing_item['consist']}.con</span>"
+            f"<span style='color:{theme.TEXT_MUTED};'>{consist_where}</span>"
         )
         consist_lbl.setTextFormat(Qt.TextFormat.RichText)
 
         card_layout.addWidget(missing_lbl)
+        if self._loco_type_label:
+            type_lbl = QLabel(
+                f"Type: <span style='color:{theme.TEXT};font-weight:600;'>{self._loco_type_label}</span>"
+            )
+            type_lbl.setTextFormat(Qt.TextFormat.RichText)
+            card_layout.addWidget(type_lbl)
         card_layout.addWidget(consist_lbl)
         layout.addWidget(card)
 
@@ -343,6 +401,13 @@ class FixStockDialog(QDialog):
             filter_row.addWidget(QLabel("Type:"))
             self._type_filter = QComboBox()
             self._type_filter.addItems(["All Types", "Electric", "Diesel", "Other"])
+            if self._traction in ("Electric", "Diesel"):
+                # Pre-filter to the missing loco's own type — the common case is
+                # wanting a same-type replacement, and _repopulate_combo() below
+                # will build the list against whatever this ends up set to.
+                self._type_filter.blockSignals(True)
+                self._type_filter.setCurrentText(self._traction)
+                self._type_filter.blockSignals(False)
             self._type_filter.currentTextChanged.connect(self._repopulate_combo)
             filter_row.addWidget(self._type_filter)
             filter_row.addStretch()
@@ -373,6 +438,11 @@ class FixStockDialog(QDialog):
         self._btn_one.clicked.connect(self._replace_one)
         self._btn_all.clicked.connect(self._replace_all)
         self._close_btn.clicked.connect(self.accept)
+
+        if self._act_path:
+            # Static stock lives in the .act, not a shared .con — "all consists" doesn't apply
+            self._btn_one.setText("Replace in This Activity")
+            self._btn_all.setVisible(False)
 
         btn_row.addWidget(self._btn_one)
         btn_row.addWidget(self._btn_all)
@@ -474,6 +544,19 @@ class FixStockDialog(QDialog):
         if not new_name:
             self._status_lbl.setText(
                 f"<span style='color:{theme.WARNING};'>Select a replacement {self._kind} first</span>"
+            )
+            return
+        if self._act_path:
+            self._run_async(
+                lambda: self._fixer.replace_in_activity(
+                    act_path=self._act_path,
+                    old_name=self._item["stock_name"],
+                    old_folder=self._item["stock_folder"],
+                    new_name=new_name,
+                    new_folder=new_folder,
+                    kind=self._kind,
+                ),
+                self._on_replace_one_done,
             )
             return
         self._run_async(
@@ -754,7 +837,8 @@ class MissingDependenciesPage(QWidget):
                 continue
             seen.add(key)
             if is_stock:
-                by_consist.setdefault(consist, []).append(m)
+                group_key = f"Static Consist: {consist}  (inline in .act)" if m.get("act_path") else f"Consist: {consist}"
+                by_consist.setdefault(group_key, []).append(m)
             else:
                 other_items.append(m)
 
@@ -764,10 +848,12 @@ class MissingDependenciesPage(QWidget):
                 btn.clicked.connect(lambda checked=False, _m=m: on_fix(_m))
                 self._tree.setItemWidget(row, 3, btn)
 
-        for consist_name in sorted(by_consist):
-            items = by_consist[consist_name]
+        for group_key in sorted(by_consist):
+            items = by_consist[group_key]
+            consist_name = items[0]["consist"]
+            is_static = bool(items[0].get("act_path"))
             group = QTreeWidgetItem()
-            _col(group, 0, f"Consist: {consist_name}")
+            _col(group, 0, group_key)
             _col(group, 1, f"{len(items)} missing")
             group.setFont(0, _bold_font())
             group.setForeground(0, QColor(theme.TEXT))
@@ -777,7 +863,7 @@ class MissingDependenciesPage(QWidget):
             group.setBackground(3, QColor(theme.SURFACE2))
             self._tree.addTopLevelItem(group)
             group.setExpanded(True)
-            if on_replace:
+            if on_replace and not is_static:   # Replace rewrites .srv refs; static consists have none
                 btn = _action_button("Replace", 100)
                 btn.clicked.connect(lambda checked=False, _n=consist_name: on_replace({"name": _n}))
                 self._tree.setItemWidget(group, 3, btn)
@@ -785,6 +871,9 @@ class MissingDependenciesPage(QWidget):
                 row = QTreeWidgetItem()
                 _col(row, 0, f"  {m['name']}")
                 _col(row, 1, m["type"].replace("_", " ").title())
+                if m["type"] == "missing_engine":
+                    label = _loco_type_label(m.get("stock_name", ""), m.get("stock_folder", ""))
+                    _col(row, 2, label, theme.TEXT_MUTED)
                 row.setForeground(0, QColor(theme.ERROR))
                 group.addChild(row)
                 _add_fix_button(row, m)

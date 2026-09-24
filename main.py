@@ -25,13 +25,20 @@ def main() -> None:
     window = MainWindow()
 
     def _show_main_window() -> None:
-        # Paid tool — require a valid, location-bound license key every launch.
-        if LicenseDialog().exec() != QDialog.DialogCode.Accepted:
+        from services.settings_service import SettingsService
+
+        # Paid tool — a valid, location-bound license key is required on
+        # every launch. A saved key is re-checked against the license
+        # server (see ui/license_dialog.py, services/license_service.py);
+        # an explicit rejection (revoked, or now used from a different
+        # location) clears it and re-prompts, so a settings.json copied to
+        # another machine doesn't silently grant access.
+        saved_key = SettingsService.instance().get_license_key()
+        if LicenseDialog(saved_key=saved_key).exec() != QDialog.DialogCode.Accepted:
             sys.exit(0)
 
         window.show()
         # Navigate to settings on first run
-        from services.settings_service import SettingsService
         if not SettingsService.instance().is_configured():
             window._navigate("settings")  # noqa: SLF001
 

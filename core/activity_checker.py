@@ -18,6 +18,8 @@ from services.file_service import (
     _read_msts_file,
     _extract_block,
     _extract_all_blocks,
+    _extract_leading_token,
+    _parse_stock_refs,
     _extract_value,
     _extract_inner,
     _extract_name,
@@ -63,9 +65,12 @@ class ConsistInfo:
     con_path: Path | None
     found: bool
     stock: list[StockItem] = field(default_factory=list)
+    inline: bool = False   # stock embedded in the .act (static consist) — no .con file exists
 
     @property
     def filename(self) -> str:
+        if self.inline:
+            return "(inline in .act)"
         if self.con_path:
             return self.con_path.name
         return f"{self.name}.con"
@@ -342,6 +347,12 @@ def _extract_service_name_from_block(block: str) -> str:
         log.debug("  name via leading-quoted: %r", v)
         return v
 
+    # 0b Leading unquoted token — 22475_player_player  Player_Traffic_Definition ( ... )
+    v = _extract_leading_token(block)
+    if v:
+        log.debug("  name via leading-token: %r", v)
+        return v
+
     # A  Serial > Service_Name
     serial = _extract_block(block, "Serial")
     if serial:
@@ -458,17 +469,26 @@ class ActivityParser:
             log.debug("Inline AI services: %d", len(ai_services))
 
         # ── Static consists (ActivityObject / WagonsList) ────────────────
-        # Idle rolling stock placed directly in the world, referencing a
-        # consist by name but with no Service_Definition of its own — so it
-        # never surfaces via the player/AI train chain above.
-        static_consists: list[str] = []
+        # Idle rolling stock placed directly in the world, with no
+        # Service_Definition of its own — so it never surfaces via the
+        # player/AI train chain above. The full TrainCfg (Engine/Wagon list)
+        # is embedded in the .act; there is no .con file in TRAINS\CONSISTS.
+        # Objects sharing a name are merged, keeping each stock ref once.
+        static_consists: dict[str, dict] = {}
         for obj_block in _extract_all_blocks(text, "ActivityObject"):
             if not _re.search(r'\bObjectType\s*\(\s*WagonsList\s*\)', obj_block, _re.IGNORECASE):
                 continue
             m = _re.search(r'\bTrainCfg\s*\(\s*"([^"]+)"', obj_block, _re.IGNORECASE)
-            if m:
-                static_consists.append(m.group(1).strip())
-        log.debug("Static consists (%d): %s", len(static_consists), static_consists[:5])
+            if not m:
+                continue
+            name = m.group(1).strip()
+            cfg  = _extract_block(obj_block, "TrainCfg") or obj_block
+            entry = static_consists.setdefault(name, {"name": name, "engines": [], "wagons": []})
+            for key, kind in (("engines", "EngineData"), ("wagons", "WagonData")):
+                for ref in _parse_stock_refs(cfg, kind):
+                    if ref not in entry[key]:
+                        entry[key].append(ref)
+        log.debug("Static consists (%d): %s", len(static_consists), list(static_consists)[:5])
 
         return {
             "activity_name":    act_name,
@@ -477,7 +497,7 @@ class ActivityParser:
             "player_path":      player_path,
             "traffic_services": list(dict.fromkeys(traffic_services)),
             "ai_services":      ai_services,
-            "static_consists":  list(dict.fromkeys(static_consists)),
+            "static_consists":  list(static_consists.values()),
         }
 
 
@@ -647,25 +667,30 @@ class DependencyResolver:
 
         # ── Static consists (idle rolling stock placed directly in the world) ─
         static_consists: list[StaticConsistDependency] = []
-        sc_names = parsed["static_consists"]
-        total_sc = len(sc_names)
-        for idx, name in enumerate(sc_names):
+        sc_list  = parsed["static_consists"]
+        total_sc = len(sc_list)
+        for idx, sc in enumerate(sc_list):
+            name = sc["name"]
             pct = 85 + int(10 * idx / max(total_sc, 1))
             _prog(pct, f"Resolving static consist: {name}...")
-            con = self._con_p.resolve(name)
-            if not con.found:
-                missing.append({"type": "missing_consist", "name": name})
-                log.warning("Missing static consist: %s", name)
-            else:
-                for s in con.missing_stock:
-                    missing.append({
-                        "type": f"missing_{s.kind.lower()}",
-                        "name": s.filename,
-                        "consist": name,
-                        "stock_name": s.name,
-                        "stock_folder": s.folder,
-                    })
-                    log.warning("Missing %s: %s in %s (static consist)", s.kind.lower(), s.name, s.folder)
+            stock = [
+                StockItem(name=n, folder=f, kind="Engine", found=self._fs.engine_exists(n, f))
+                for n, f in sc["engines"]
+            ] + [
+                StockItem(name=n, folder=f, kind="Wagon", found=self._fs.wagon_exists(n, f))
+                for n, f in sc["wagons"]
+            ]
+            con = ConsistInfo(name=name, con_path=None, found=True, stock=stock, inline=True)
+            for s in con.missing_stock:
+                missing.append({
+                    "type": f"missing_{s.kind.lower()}",
+                    "name": s.filename,
+                    "consist": name,
+                    "stock_name": s.name,
+                    "stock_folder": s.folder,
+                    "act_path": str(act_path),   # inline stock — fixes rewrite the .act
+                })
+                log.warning("Missing %s: %s in %s (static consist)", s.kind.lower(), s.name, s.folder)
             static_consists.append(StaticConsistDependency(label=f"Static Consist — {name}", consist=con))
 
         report = DependencyReport(

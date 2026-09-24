@@ -62,6 +62,27 @@ class StockFixer:
             self._log.info(f"StockFix: replaced {old_name} → {new_name} in {con_path.name}")
         return result
 
+    def replace_in_activity(
+        self,
+        act_path: Path,
+        old_name: str,
+        old_folder: str,
+        new_name: str,
+        new_folder: str,
+        kind: str,
+    ) -> FixResult:
+        """Replace a stock item inside an .act file — static consists (ActivityObject /
+        WagonsList) embed their stock inline, so there is no .con to edit."""
+        if not act_path.exists():
+            return FixResult(success=False, message=f"Activity not found: {act_path.name}")
+        self._backup.backup_files([act_path], "StockFix")
+        ok, msg = self._rewrite(act_path, old_name, old_folder, new_name, new_folder, kind)
+        result = FixResult(success=ok, message=msg)
+        if ok:
+            result.updated.append(act_path.name)
+            self._log.info(f"StockFix: replaced {old_name} → {new_name} in {act_path.name} (static consists)")
+        return result
+
     def replace_in_all_consists(
         self,
         old_name: str,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 """Reusable widgets shared across pages."""
-from PySide6.QtCore import Qt, Signal, QThread, QEvent, QSortFilterProxyModel
+from PySide6.QtCore import Qt, Signal, QThread, QTimer, QEvent, QSortFilterProxyModel
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QCompleter, QFrame, QHBoxLayout,
     QLabel, QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
@@ -219,7 +219,14 @@ class Worker(QThread):
     def start(self, *args, **kwargs) -> None:
         Worker._active.add(self)
         self.finished.connect(lambda: Worker._active.discard(self))
-        super().start(*args, **kwargs)
+        # Deferred by one event-loop tick rather than started immediately: callers
+        # invariably show a BusyOverlay right before calling this, and starting the
+        # thread in the same call stack lets the (CPU-heavy, GIL-holding) background
+        # work begin before Qt has processed the overlay's own show/paint event —
+        # the overlay then appears to "freeze" for however long the work takes,
+        # instead of appearing immediately. Yielding to the event loop once first
+        # guarantees the overlay is actually on screen before the thread starts.
+        QTimer.singleShot(0, lambda: super(Worker, self).start(*args, **kwargs))
 
     def run(self) -> None:
         try:
@@ -231,28 +238,45 @@ class Worker(QThread):
 
 class BusyOverlay(QWidget):
     """Translucent 'please wait' overlay covering its parent widget while a
-    background operation runs. Also swaps in the app-wide wait cursor so
-    the whole window reads as busy, not just this widget."""
+    background operation runs. The spinner and message live inside an
+    opaque card rather than floating directly on the dimmed backdrop, so
+    they read as a clean loading indicator instead of visually overlapping
+    the (still-visible-through-the-tint) content behind them. Also swaps in
+    the app-wide wait cursor so the whole window reads as busy, not just
+    this widget."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setStyleSheet("background-color: rgba(10, 10, 14, 165);")
-        lay = QVBoxLayout(self)
-        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.setSpacing(10)
+        self.setStyleSheet("background-color: rgba(8, 9, 12, 150);")
+
+        outer = QVBoxLayout(self)
+        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        card = QFrame()
+        card.setFixedWidth(260)
+        card.setStyleSheet(
+            f"QFrame {{ background-color: {theme.SURFACE2}; "
+            f"border: 1px solid {theme.BORDER}; border-radius: 10px; }}"
+        )
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(24, 22, 24, 22)
+        card_lay.setSpacing(12)
 
         self._label = QLabel("Please wait…")
         self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._label.setWordWrap(True)
         self._label.setStyleSheet(
-            "color: #ffffff; font-size: 14px; font-weight: 600; background: transparent;"
+            f"color: {theme.TEXT}; font-size: 13px; font-weight: 600; "
+            "background: transparent; border: none;"
         )
         bar = QProgressBar()
         bar.setRange(0, 0)  # indeterminate
         bar.setTextVisible(False)
-        bar.setFixedWidth(220)
+        bar.setFixedHeight(8)
 
-        lay.addWidget(self._label)
-        lay.addWidget(bar)
+        card_lay.addWidget(self._label)
+        card_lay.addWidget(bar)
+        outer.addWidget(card)
 
         parent.installEventFilter(self)
         self._cursor_set = False
@@ -268,6 +292,12 @@ class BusyOverlay(QWidget):
         self.setGeometry(self.parent().rect())
         self.raise_()
         self.show()
+        # Force an immediate synchronous paint instead of waiting for the event
+        # loop to get around to it — otherwise, since the caller starts the
+        # background Worker right after this returns, the overlay can still be
+        # unpainted (or only half-drawn) for the entire duration of that work,
+        # which is exactly what read as "loader stuck / app frozen" before.
+        self.repaint()
         if not self._cursor_set:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             self._cursor_set = True

@@ -48,6 +48,21 @@ def _extract_leading_quoted(text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+def _extract_leading_token(text: str) -> str:
+    """Leading quoted string, or a bare unquoted token that isn't itself a key ( ... ).
+
+        "12675 Kovai SF Express" ...          → "12675 Kovai SF Express"
+        22475_player_player  Player_Traffic_Definition ( ... )  → "22475_player_player"
+        Name ( foo )                          → ""  (a sub-key, not a leading name)
+    """
+    quoted = _extract_leading_quoted(text)
+    if quoted:
+        return quoted
+    # (?=\s|$) stops backtracking into a shorter prefix, e.g. "Nam" out of "Name ("
+    m = re.match(r'\s*([^\s()"]+)(?=\s|$)(?!\s*\()', text or "")
+    return m.group(1).strip() if m else ""
+
+
 def _extract_inner(text: str, key: str) -> str:
     """Extract the FULL trimmed content of key ( ... ), supporting multiword unquoted values.
 
@@ -432,7 +447,7 @@ class FileService:
 
         # Player service — Train_Config and PathID live INSIDE the Player_Service_Definition block
         ps_block = _extract_block(text, "Player_Service_Definition")
-        player_service = (_extract_leading_quoted(ps_block) or _extract_name(ps_block)) if ps_block else ""
+        player_service = (_extract_leading_token(ps_block) or _extract_name(ps_block)) if ps_block else ""
         player_consist = _clean_msts_value(_extract_quoted(ps_block, "Train_Config") or _extract_inner(ps_block, "Train_Config")) if ps_block else ""
         player_path = _clean_msts_value(_extract_quoted(ps_block, "PathID") or _extract_inner(ps_block, "PathID")) if ps_block else ""
 

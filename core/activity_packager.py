@@ -105,15 +105,13 @@ class ActivityPackager:
             if trails_path:
                 _add(self._fs.find_path_file(route_name, trails_path))
 
-        # Static rolling stock placed directly in the world (ActivityObject / WagonsList)
-        # references a consist by name but has no Service_Definition of its own, so the
-        # dependency tree above never sees it.
-        for obj_block in _extract_all_blocks(text, "ActivityObject"):
-            if not re.search(r'\bObjectType\s*\(\s*WagonsList\s*\)', obj_block, re.IGNORECASE):
-                continue
-            m = re.search(r'\bTrainCfg\s*\(\s*"([^"]+)"', obj_block, re.IGNORECASE)
-            if m:
-                _add(self._fs.find_consist_file(m.group(1).strip()))
+        # Static rolling stock (ActivityObject / WagonsList) is embedded in the .act
+        # itself — no .con file to package, but its stock is still required.
+        for sc in report.static_consists:
+            for s in sc.consist.stock:
+                tag = "ENG" if s.kind == "Engine" else "WAG"
+                suffix = "" if s.found else "  [MISSING]"
+                stock_lines.append(f"  [{tag}] {s.name}  ({s.folder}){suffix}  [static]")
 
         _p(50, f"Collected {len(collected)} files")
 

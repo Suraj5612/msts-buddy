@@ -4,15 +4,30 @@ import requests
 
 class LicenseError(Exception):
     """Raised with a user-facing message when a license key fails to
-    validate — invalid key, revoked key, already active elsewhere, or the
-    license server / geolocation lookup couldn't be reached."""
+    validate because the license server / geolocation lookup couldn't be
+    reached (network issue, cold start, rate limit) — i.e. we simply don't
+    know whether the key is good. Callers re-checking an already-saved key
+    should treat this as fail-open (keep the key, let the app proceed)
+    rather than punishing the user for being offline. See LicenseRejected
+    for the case where the server was reachable and said no."""
+
+
+class LicenseRejected(LicenseError):
+    """Raised when the license server was reachable and explicitly refused
+    the key — invalid, revoked, or already active from a different location
+    (see license_backend/AppsScript.gs, MAX_DISTANCE_KM). Unlike the base
+    LicenseError, this means we positively know the key is no longer good,
+    so callers re-checking a saved key should clear it and re-prompt."""
 
 
 class LicenseService:
     """Validates the user's license key against the Google Apps Script
-    backend on every app launch — this is a paid tool, so there is
-    deliberately no local persistence of a "logged in" state; the key must
-    be re-entered and re-validated each time (see ui/license_dialog.py).
+    backend. ui/license_dialog.py calls this on every launch — both the
+    first time a key is entered, and to re-check a key already saved in
+    settings.json (see main.py) — so copying settings.json to another
+    machine doesn't silently grant access: the next launch re-validates
+    against the server, and a location mismatch (LicenseRejected) clears
+    the saved key and re-prompts.
 
     A key is bound to the location it's first activated from (approximate,
     via IP geolocation) and rejected if reused far from that location, to
@@ -57,7 +72,7 @@ class LicenseService:
             raise LicenseError(f"Could not reach the license server: {e}")
 
         if not result.get("valid"):
-            raise LicenseError(result.get("message") or "Invalid license key.")
+            raise LicenseRejected(result.get("message") or "Invalid license key.")
 
     def _get_location(self) -> dict:
         """Try ipapi.co first, falling back to geojs.io if it's unreachable

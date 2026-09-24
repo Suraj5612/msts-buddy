@@ -51,7 +51,8 @@ class ConsistEditor:
         for t in trains:
             _add(t.service.consist, t.label)
         for sc in report.static_consists:
-            _add(sc.consist, sc.label)
+            if not sc.consist.inline:   # inline static stock has no .con file to edit
+                _add(sc.consist, sc.label)
 
         return sorted(by_key.values(), key=lambda u: u.consist.name.casefold())
 
