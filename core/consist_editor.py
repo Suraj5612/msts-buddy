@@ -18,6 +18,18 @@ class ConsistUsage:
 
 
 @dataclass
+class ConsistHealth:
+    """Whether a consist, as it currently sits on disk, is usable."""
+    con_path: Path | None
+    problem: str = ""      # short reason; empty means the consist is fine
+    missing: list[StockEntry] = field(default_factory=list)
+
+    @property
+    def broken(self) -> bool:
+        return bool(self.problem)
+
+
+@dataclass
 class ConsistEditResult:
     success: bool
     message: str = ""
@@ -58,6 +70,31 @@ class ConsistEditor:
 
     def load(self, con_path: Path) -> OrderedConsist:
         return self._fs.parse_consist_ordered(con_path)
+
+    def check_health(self, consist: ConsistInfo) -> ConsistHealth:
+        """Re-read a report's consist from disk. The report itself may be out
+        of date if stock was fixed or files changed after the check ran."""
+        path = consist.con_path
+        if path is None or not path.exists():
+            path = self._fs.find_consist_file(consist.name)
+        if path is None or not path.exists():
+            return ConsistHealth(con_path=None, problem="Consist file not found")
+        return self.health_of(self.load(path))
+
+    def health_of(self, consist: OrderedConsist) -> ConsistHealth:
+        path = consist.file_path
+        if consist.parse_error:
+            return ConsistHealth(con_path=path, problem=consist.parse_error)
+        missing = [e for e in consist.entries if not self.stock_exists(e)]
+        problem = ""
+        if missing:
+            problem = f"{len(missing)} missing item{'s' if len(missing) != 1 else ''}"
+        return ConsistHealth(con_path=path, problem=problem, missing=missing)
+
+    def stock_exists(self, entry: StockEntry) -> bool:
+        if entry.kind == "Engine":
+            return self._fs.engine_exists(entry.name, entry.folder)
+        return self._fs.wagon_exists(entry.name, entry.folder)
 
     def create(self, name: str, display_name: str, entries: list[StockEntry]) -> ConsistEditResult:
         try:

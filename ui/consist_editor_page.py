@@ -3,8 +3,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, Signal
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ui import theme
@@ -13,42 +13,75 @@ from ui.shape_preview_widget import ShapePreviewWidget
 from ui.consist_strip import ConsistStrip
 from ui.consist_content_panel import ConsistContentPanel
 from ui.stock_catalog_panel import StockCatalogPanel, section_label
-from core.activity_checker import CheckStatus, DependencyReport
-from core.consist_editor import ConsistEditor, ConsistUsage
+from core.activity_checker import DependencyReport
+from core.consist_editor import ConsistEditor, ConsistHealth, ConsistUsage
 from models.consist import OrderedConsist, StockEntry
 
 
-_MARK = {
-    CheckStatus.PASSED: "✓",
-    CheckStatus.FAILED: "✗",
-}
-
-_COL_CONSISTS = 250
+_COL_CONSISTS = 270
 COL_CONTENT = 320
 COL_CATALOG = 340
 
+_ROW_HEIGHT = 62
+_TOOLTIP_LIMIT = 12
 
-def _make_consist_row_widget(usage: ConsistUsage) -> QWidget:
-    con = usage.consist
-    w = QWidget()
-    lay = QVBoxLayout(w)
-    lay.setContentsMargins(8, 5, 8, 5)
-    lay.setSpacing(1)
 
-    mark = _MARK[CheckStatus.PASSED] if con.found else _MARK[CheckStatus.FAILED]
-    color = theme.TEXT if con.found else theme.ERROR
-    name_lbl = QLabel(f"<span style='color:{color};font-weight:600;'>{mark}  {con.name}</span>")
-    name_lbl.setTextFormat(Qt.TextFormat.RichText)
+def _limited_lines(lines: list[str]) -> str:
+    shown = lines[:_TOOLTIP_LIMIT]
+    if len(lines) > len(shown):
+        shown.append(f"… and {len(lines) - len(shown)} more")
+    return "\n".join(f"  • {line}" for line in shown)
 
-    used_lbl = QLabel(
-        f"<span style='color:{theme.TEXT_MUTED};font-size:11px;'>Used by: {', '.join(usage.used_by)}</span>"
-    )
-    used_lbl.setTextFormat(Qt.TextFormat.RichText)
-    used_lbl.setWordWrap(True)
 
-    lay.addWidget(name_lbl)
-    lay.addWidget(used_lbl)
-    return w
+class _ConsistRow(QWidget):
+    """One entry in the consist list: name, OK / broken status, and users."""
+
+    def __init__(self, usage: ConsistUsage, health: ConsistHealth) -> None:
+        super().__init__()
+        self._usage = usage
+        # Transparent so the list's selection highlight shows through.
+        self.setStyleSheet("QWidget { background: transparent; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(0)
+
+        self._name = QLabel()
+        self._status = QLabel()
+        self._used = QLabel()
+        for label in (self._name, self._status, self._used):
+            # Long text is elided rather than widening the column.
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            lay.addWidget(label)
+        self._used.setStyleSheet(f"color:{theme.TEXT_MUTED}; font-size:11px;")
+        self.set_health(health)
+
+    def set_health(self, health: ConsistHealth) -> None:
+        name = self._usage.consist.name
+        used_by = ", ".join(self._usage.used_by)
+        mark, color = ("✗", theme.ERROR) if health.broken else ("✓", theme.SUCCESS)
+
+        self._name.setStyleSheet(
+            f"color:{theme.ERROR if health.broken else theme.TEXT}; font-weight:600;")
+        self._status.setStyleSheet(f"color:{color}; font-size:11px; font-weight:600;")
+        self._set_elided(self._name, f"{mark}  {name}")
+        self._set_elided(self._status,
+                         f"BROKEN — {health.problem}" if health.broken else "OK")
+        self._set_elided(self._used, f"Used by: {used_by}")
+
+        tip = [name, f"Broken — {health.problem}" if health.broken else "No problems found"]
+        if health.missing:
+            tip.append(_limited_lines(
+                [f"{e.kind}: {e.name}  ({e.folder})" for e in health.missing]))
+        tip.append("Used by:")
+        tip.append(_limited_lines(self._usage.used_by))
+        self.setToolTip("\n".join(tip))
+
+    @staticmethod
+    def _set_elided(label: QLabel, text: str) -> None:
+        label.ensurePolished()   # apply the stylesheet font before measuring
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setText(label.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, _COL_CONSISTS - 36))
 
 
 # ── Consist Editor page ────────────────────────────────────────────────────────
@@ -73,6 +106,7 @@ class ConsistEditorPage(QWidget):
         self._file_service = None
         self._editor: ConsistEditor | None = None
         self._usages: list[ConsistUsage] = []
+        self._health: list[ConsistHealth] = []   # parallel to _usages
         self._current: OrderedConsist | None = None
         self._previous_row: int | None = None
         self._dirty = False
@@ -117,8 +151,17 @@ class ConsistEditorPage(QWidget):
         # Column 1: consists used by this activity
         col1 = QVBoxLayout()
         col1.addWidget(section_label("CONSISTS"))
+        self._summary_lbl = QLabel("")
+        col1.addWidget(self._summary_lbl)
+        self._broken_only = QCheckBox("Show broken only")
+        self._broken_only.toggled.connect(self._on_broken_only_toggled)
+        col1.addWidget(self._broken_only)
         self._consist_list = QListWidget()
         self._consist_list.setFixedWidth(_COL_CONSISTS)
+        self._consist_list.setStyleSheet(
+            f"QListWidget::item {{ padding: 0; border-bottom: 1px solid {theme.BORDER}; }}"
+            f"QListWidget::item:selected {{ background: {theme.SELECTION}; }}"
+        )
         self._consist_list.currentRowChanged.connect(self._on_consist_selected)
         col1.addWidget(self._consist_list, 1)
         body.addLayout(col1)
@@ -181,14 +224,20 @@ class ConsistEditorPage(QWidget):
         self._status_lbl.setText("")
 
         self._usages = self._editor.list_consists_for_report(report) if self._editor else []
+        self._health = [self._editor.check_health(u.consist) for u in self._usages]
+
+        self._broken_only.blockSignals(True)
+        self._broken_only.setChecked(False)
+        self._broken_only.blockSignals(False)
 
         self._consist_list.blockSignals(True)
-        for usage in self._usages:
+        for usage, health in zip(self._usages, self._health):
             item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 50))
+            item.setSizeHint(QSize(0, _ROW_HEIGHT))
             self._consist_list.addItem(item)
-            self._consist_list.setItemWidget(item, _make_consist_row_widget(usage))
+            self._consist_list.setItemWidget(item, _ConsistRow(usage, health))
         self._consist_list.blockSignals(False)
+        self._update_summary()
 
         self._catalog.ensure_loaded()
         if self._usages:
@@ -214,16 +263,18 @@ class ConsistEditorPage(QWidget):
         self._content.clear()
         self._status_lbl.setText("")
 
-        usage = self._usages[row]
-        con = usage.consist
-        if not con.found or not con.con_path or not self._editor:
+        con = self._usages[row].consist
+        con_path = self._health[row].con_path
+        if not con_path or not con_path.exists() or not self._editor:
             self._content.set_title(f"{con.name} — file not found")
             self._file_lbl.setText("—")
             self._current = None
             self._refresh_button_states()
+            self._apply_filter()
             return
 
-        self._current = self._editor.load(con.con_path)
+        self._current = self._editor.load(con_path)
+        self._set_health(row, self._editor.health_of(self._current))
         if self._current.parse_error:
             self._content.set_title(f"{con.name} — {self._current.parse_error}")
             self._file_lbl.setText(self._current.file_path.name)
@@ -237,11 +288,47 @@ class ConsistEditorPage(QWidget):
         self._content.select_first()
 
     def _stock_exists(self, entry: StockEntry) -> bool:
-        if not self._file_service:
-            return True
-        if entry.kind == "Engine":
-            return self._file_service.engine_exists(entry.name, entry.folder)
-        return self._file_service.wagon_exists(entry.name, entry.folder)
+        return self._editor.stock_exists(entry) if self._editor else True
+
+    # ── Broken / OK status ───────────────────────────────────────────────
+
+    def _set_health(self, row: int, health: ConsistHealth) -> None:
+        self._health[row] = health
+        widget = self._consist_list.itemWidget(self._consist_list.item(row))
+        if isinstance(widget, _ConsistRow):
+            widget.set_health(health)
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        total = len(self._health)
+        broken = sum(h.broken for h in self._health)
+        if not total:
+            text, color = "", theme.TEXT_MUTED
+        elif broken:
+            text, color = f"✗  {broken} of {total} broken", theme.ERROR
+        else:
+            text, color = f"✓  All {total} OK", theme.SUCCESS
+        self._summary_lbl.setText(text)
+        self._summary_lbl.setStyleSheet(f"color:{color}; font-size:12px; font-weight:600;")
+        # Stays usable while ticked, so it can always be un-ticked.
+        self._broken_only.setEnabled(broken > 0 or self._broken_only.isChecked())
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        only_broken = self._broken_only.isChecked()
+        current = self._consist_list.currentRow()
+        for row in range(min(self._consist_list.count(), len(self._health))):
+            # The open consist stays visible even once it has been fixed.
+            hidden = only_broken and not self._health[row].broken and row != current
+            self._consist_list.setRowHidden(row, hidden)
+
+    def _on_broken_only_toggled(self, checked: bool) -> None:
+        current = self._consist_list.currentRow()
+        if checked and not (0 <= current < len(self._health) and self._health[current].broken):
+            first = next((i for i, h in enumerate(self._health) if h.broken), None)
+            if first is not None:
+                self._consist_list.setCurrentRow(first)
+        self._update_summary()
 
     # ── Selection → preview / add ────────────────────────────────────────
 
@@ -302,6 +389,9 @@ class ConsistEditorPage(QWidget):
             self._content.set_entries(self._current.entries)
             self._dirty = False
             self._refresh_button_states()
+            row = self._consist_list.currentRow()
+            if self._editor and 0 <= row < len(self._health):
+                self._set_health(row, self._editor.health_of(self._current))
             self.status_message.emit(result.message)
 
     def _on_save_error(self, msg: str) -> None:

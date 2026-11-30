@@ -38,7 +38,7 @@ def main() -> None:
         if LicenseDialog(saved_key=saved_key).exec() != QDialog.DialogCode.Accepted:
             sys.exit(0)
 
-        window.show()
+        window.showMaximized()
         # Navigate to settings on first run
         if not SettingsService.instance().is_configured():
             window._navigate("settings")  # noqa: SLF001

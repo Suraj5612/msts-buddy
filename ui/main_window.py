@@ -51,9 +51,8 @@ class MainWindow(QMainWindow):
         self._wire_services()
         self._refresh_all()
 
-        # Listen for new log entries — forward to status bar and check page log panel
+        # Listen for new log entries — warnings and errors show in the status bar
         self._logger.signals.new_entry.connect(self._on_log_entry)
-        self._logger.signals.new_entry.connect(self._forward_log_to_pages)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -102,6 +101,7 @@ class MainWindow(QMainWindow):
         # Connect dashboard refresh button
         dashboard: DashboardPage = self._pages["dashboard"]  # type: ignore
         dashboard.refresh_requested.connect(self._refresh_all)
+        dashboard.navigate_requested.connect(self._navigate)
 
         # Connect settings signals
         settings_page: SettingsPage = self._pages["settings"]  # type: ignore
@@ -227,8 +227,3 @@ class MainWindow(QMainWindow):
     def _on_log_entry(self, level: str, message: str) -> None:
         if level in ("WARNING", "ERROR"):
             self._show_status(f"[{level}] {message}")
-
-    def _forward_log_to_pages(self, level: str, message: str) -> None:
-        check_page = self._pages.get("check")
-        if check_page and hasattr(check_page, "append_log"):
-            check_page.append_log(level, message)

@@ -1,9 +1,9 @@
 from __future__ import annotations
 """Reusable widgets shared across pages."""
-from PySide6.QtCore import Qt, Signal, QThread, QTimer, QEvent, QSortFilterProxyModel
+from PySide6.QtCore import Qt, Signal, QThread, QTimer, QEvent, QMargins, QSortFilterProxyModel
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QCompleter, QFrame, QHBoxLayout,
-    QLabel, QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QComboBox, QCompleter, QDialog, QFrame, QHBoxLayout,
+    QLabel, QProgressBar, QPushButton, QStyle, QTextEdit, QVBoxLayout, QWidget,
 )
 from typing import Callable
 from ui import theme
@@ -76,28 +76,54 @@ class Separator(QFrame):
 
 
 class StatCard(QFrame):
-    def __init__(self, label: str, value: str = "0", parent: QWidget | None = None) -> None:
+    def __init__(self, label: str, value: str = "0", icon: str = "",
+                 accent: str = theme.ACCENT_HOVER, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("statCard")
+        # Selectors are scoped by object name: a bare `QFrame` rule would also
+        # match the child QLabels (QLabel subclasses QFrame) and box each one.
         self.setStyleSheet(f"""
-            QFrame {{
+            QFrame#statCard {{
                 background-color: {theme.SURFACE};
                 border: 1px solid {theme.BORDER};
                 border-radius: 10px;
-                padding: 4px;
             }}
+            QLabel {{ background: transparent; border: none; }}
         """)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(6)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(14)
+
+        self._chip: QLabel | None = None
+        if icon:
+            self._chip = QLabel()
+            self._chip.setFixedSize(46, 46)
+            self._chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.set_icon(icon, accent)
+            lay.addWidget(self._chip)
+
+        text = QVBoxLayout()
+        text.setSpacing(0)
         self._value_label = QLabel(value)
-        self._value_label.setStyleSheet(f"font-size: 32px; font-weight: 700; color: {theme.TEXT};")
+        self._value_label.setStyleSheet(f"font-size: 28px; font-weight: 700; color: {theme.TEXT};")
         self._desc_label = QLabel(label)
         self._desc_label.setStyleSheet(f"font-size: 12px; color: {theme.TEXT_MUTED};")
-        lay.addWidget(self._value_label)
-        lay.addWidget(self._desc_label)
+        text.addWidget(self._value_label)
+        text.addWidget(self._desc_label)
+        lay.addLayout(text, 1)
 
     def set_value(self, value: str) -> None:
         self._value_label.setText(value)
+
+    def set_icon(self, icon: str, accent: str) -> None:
+        if self._chip is None:
+            return
+        self._chip.setText(icon)
+        # 8-digit hex is #AARRGGBB in Qt: "22" is the alpha of the tint.
+        self._chip.setStyleSheet(
+            f"font-size: 20px; color: {accent}; border-radius: 10px; "
+            f"background-color: #22{accent.lstrip('#')};"
+        )
 
 
 class ProgressPanel(QWidget):
@@ -152,31 +178,85 @@ class LogPanel(QTextEdit):
         sb.setValue(sb.maximum())
 
 
-class InfoBar(QWidget):
+class InfoBar(QFrame):
     """Inline notification banner."""
+    _COLORS = {
+        "info": (theme.ACCENT_HOVER, "#0d2340"),
+        "success": (theme.SUCCESS, "#0d2b0d"),
+        "warning": (theme.WARNING, "#2b1f00"),
+        "error": (theme.ERROR, "#2b0d0d"),
+    }
+
     def __init__(self, message: str, level: str = "info", parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        colors = {
-            "info": (theme.ACCENT, "#0d2340"),
-            "success": (theme.SUCCESS, "#0d2b0d"),
-            "warning": (theme.WARNING, "#2b1f00"),
-            "error": (theme.ERROR, "#2b0d0d"),
-        }
-        fg, bg = colors.get(level, colors["info"])
+        self.setObjectName("infoBar")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        self._label = QLabel()
+        self._label.setWordWrap(True)
+        lay.addWidget(self._label)
+        self.set_message(message, level)
+
+    def set_message(self, message: str, level: str = "info") -> None:
+        fg, bg = self._COLORS.get(level, self._COLORS["info"])
         self.setStyleSheet(f"""
-            QWidget {{
+            QFrame#infoBar {{
                 background-color: {bg};
                 border: 1px solid {fg};
                 border-radius: 6px;
-                padding: 2px;
             }}
+            QLabel {{ color: {fg}; border: none; background: transparent; }}
         """)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lbl = QLabel(message)
-        lbl.setStyleSheet(f"color: {fg}; border: none; background: transparent;")
-        lbl.setWordWrap(True)
-        lay.addWidget(lbl)
+        self._label.setText(message)
+
+
+class Card(QFrame):
+    """Rounded panel with a heading. Add content to `body`; optional
+    right-aligned header controls go in `header`."""
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setStyleSheet(f"""
+            QFrame#card {{
+                background-color: {theme.SURFACE};
+                border: 1px solid {theme.BORDER};
+                border-radius: 10px;
+            }}
+            QLabel, ProgressPanel {{ background: transparent; }}
+        """)
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(16, 14, 16, 14)
+        self.body.setSpacing(10)
+
+        self.header = QHBoxLayout()
+        heading = QLabel(title)
+        heading.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self.header.addWidget(heading)
+        self.header.addStretch()
+        self.body.addLayout(self.header)
+
+
+class ScreenFittedDialog(QDialog):
+    """Dialog that opens horizontally centred on its owner's screen and uses
+    the full available height (above the taskbar), so its bottom buttons can
+    never end up off-screen. Set `preferred_width` to choose the width."""
+
+    preferred_width = 640
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)   # QDialog positions itself here; override after
+        if event.spontaneous():    # e.g. restored from minimized — leave it alone
+            return
+        parent = self.parentWidget()
+        area = (parent.window() if parent else self).screen().availableGeometry()
+        handle = self.windowHandle()
+        frame = handle.frameMargins() if handle else QMargins()
+        # setGeometry() places the content area, so leave room for the frame.
+        top = frame.top() or self.style().pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight)
+        width = min(self.preferred_width, area.width() - frame.left() - frame.right())
+        height = area.height() - top - frame.bottom()
+        self.setGeometry(area.x() + (area.width() - width) // 2, area.y() + top, width, height)
 
 
 class Worker(QThread):
