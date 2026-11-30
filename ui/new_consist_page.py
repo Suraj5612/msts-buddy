@@ -1,23 +1,28 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QSize, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
     QVBoxLayout, QWidget,
 )
 
 from ui import theme
 from ui.widgets import BusyOverlay, SectionTitle, Separator, Worker
-from ui.stock_editor_widgets import AddStockDialog, stock_icon, stock_row_text
+from ui.shape_preview_widget import ShapePreviewWidget
+from ui.consist_strip import ConsistStrip
+from ui.consist_content_panel import ConsistContentPanel
+from ui.stock_catalog_panel import StockCatalogPanel, section_label
+from ui.consist_editor_page import COL_CATALOG, COL_CONTENT
 from core.consist_editor import ConsistEditor
 from models.consist import StockEntry
 
 
 class NewConsistPage(QWidget):
-    """Build a brand-new consist from scratch: name it, then add engines and
-    wagons the same way the Edit Consists page does, and write it out as a
-    new .con file in TRAINS\\CONSISTS."""
+    """Build a brand-new consist from scratch, laid out like the Edit Consists
+    page (minus the list of existing consists): consist content · all stock with
+    search and Add Beg / Add Cur / Add End · large preview · whole-consist strip.
+    Name it along the bottom and write it out as a new .con file in
+    TRAINS\\CONSISTS."""
 
     status_message = Signal(str)
     back_requested = Signal()
@@ -27,23 +32,35 @@ class NewConsistPage(QWidget):
         self._file_service = None
         self._editor: ConsistEditor | None = None
         self._worker: Worker | None = None
+        self._previewer = None
         self._dirty = False
         self._build_ui()
         self._overlay = BusyOverlay(self)
-        self._update_toolbar_state()
 
     def set_file_service(self, fs) -> None:
         self._file_service = fs
+        self._catalog.set_file_service(fs)
+        if self.isVisible():
+            self._catalog.ensure_loaded()
 
     def set_consist_editor(self, editor: ConsistEditor) -> None:
         self._editor = editor
+
+    def set_shape_previewer(self, previewer) -> None:
+        self._previewer = previewer
+        self._preview.set_previewer(previewer)
+        self._strip.set_previewer(previewer)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._catalog.ensure_loaded()     # lazy: scanning a big TRAINSET takes a moment
 
     # ── UI ───────────────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 28, 32, 28)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 20, 24, 14)
+        root.setSpacing(10)
 
         header_row = QHBoxLayout()
         header_row.addWidget(SectionTitle("New Consist", "Build a new consist from scratch"))
@@ -55,125 +72,86 @@ class NewConsistPage(QWidget):
         root.addLayout(header_row)
         root.addWidget(Separator())
 
-        name_row = QHBoxLayout()
-        name_row.setSpacing(18)
+        body = QHBoxLayout()
+        body.setSpacing(14)
 
-        name_col = QVBoxLayout()
-        name_col.addWidget(QLabel("Consist name (filename):"))
+        # Column 1: the consist being built
+        self._content = ConsistContentPanel(COL_CONTENT)
+        self._content.edited.connect(self._mark_dirty)
+        self._content.current_entry_changed.connect(self._on_content_selected)
+        self._content.set_editable(True)
+        body.addWidget(self._content)
+
+        # Column 2: all stock + search + add buttons
+        self._catalog = StockCatalogPanel(COL_CATALOG)
+        self._catalog.add_requested.connect(self._on_add_requested)
+        self._catalog.selection_changed.connect(self._on_catalog_selected)
+        self._catalog.set_editable(True)
+        body.addWidget(self._catalog)
+
+        # Column 3: large preview of the selected stock
+        col3 = QVBoxLayout()
+        col3.addWidget(section_label("PREVIEW"))
+        self._preview = ShapePreviewWidget()
+        self._preview.setMinimumWidth(380)
+        col3.addWidget(self._preview)
+        col3.addStretch()
+        body.addLayout(col3, 1)
+        root.addLayout(body, 1)
+
+        # Name row + create
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        file_lbl = QLabel("File Name:")
+        file_lbl.setStyleSheet(f"color:{theme.TEXT_MUTED};")
+        name_row.addWidget(file_lbl)
         self._name_edit = QLineEdit()
         self._name_edit.setPlaceholderText("e.g. 12301 Howrah Rajdhani")
         self._name_edit.textEdited.connect(self._mark_dirty)
-        name_col.addWidget(self._name_edit)
-        name_row.addLayout(name_col, 1)
-
-        display_col = QVBoxLayout()
-        display_col.addWidget(QLabel("Display name (shown in-game):"))
+        name_row.addWidget(self._name_edit, 1)
+        display_lbl = QLabel("Display Name:")
+        display_lbl.setStyleSheet(f"color:{theme.TEXT_MUTED};")
+        name_row.addWidget(display_lbl)
         self._display_edit = QLineEdit()
-        self._display_edit.setPlaceholderText("Defaults to the consist name")
+        self._display_edit.setPlaceholderText("Shown in-game (defaults to the file name)")
         self._display_edit.textEdited.connect(self._mark_dirty)
-        display_col.addWidget(self._display_edit)
-        name_row.addLayout(display_col, 1)
-
-        root.addLayout(name_row)
-
-        list_lbl = QLabel("STOCK")
-        list_lbl.setObjectName("section")
-        root.addWidget(list_lbl)
-
-        self._stock_list = QListWidget()
-        self._stock_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._stock_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self._stock_list.setIconSize(QSize(18, 18))
-        self._stock_list.setStyleSheet("QListWidget::item { padding: 5px 4px; min-height: 22px; }")
-        self._stock_list.model().rowsMoved.connect(self._mark_dirty)
-        self._stock_list.currentRowChanged.connect(self._update_toolbar_state)
-        root.addWidget(self._stock_list, 1)
-
-        toolbar = QHBoxLayout()
-        self._add_engine_btn = QPushButton("Add Engine…")
-        self._add_engine_btn.setIcon(stock_icon("Engine"))
-        self._add_wagon_btn = QPushButton("Add Wagon…")
-        self._add_wagon_btn.setIcon(stock_icon("Wagon"))
-        self._remove_btn = QPushButton("Remove Selected")
-        self._flip_btn = QPushButton("Toggle Flip")
+        name_row.addWidget(self._display_edit, 1)
         self._create_btn = QPushButton("Create Consist")
         self._create_btn.setObjectName("primary")
-
-        self._add_engine_btn.clicked.connect(lambda: self._add_stock("Engine"))
-        self._add_wagon_btn.clicked.connect(lambda: self._add_stock("Wagon"))
-        self._remove_btn.clicked.connect(self._remove_selected)
-        self._flip_btn.clicked.connect(self._toggle_flip)
         self._create_btn.clicked.connect(self._create)
-
-        toolbar.addWidget(self._add_engine_btn)
-        toolbar.addWidget(self._add_wagon_btn)
-        toolbar.addWidget(self._remove_btn)
-        toolbar.addWidget(self._flip_btn)
-        toolbar.addStretch()
-        toolbar.addWidget(self._create_btn)
-        root.addLayout(toolbar)
+        name_row.addWidget(self._create_btn)
+        root.addLayout(name_row)
 
         self._status_lbl = QLabel("")
         self._status_lbl.setWordWrap(True)
         self._status_lbl.setTextFormat(Qt.TextFormat.RichText)
         root.addWidget(self._status_lbl)
 
-    # ── Toolbar state ──────────────────────────────────────────────────────
+        # Bottom: the whole consist, side-on and to scale
+        self._strip = ConsistStrip()
+        self._strip.bind_list(self._content.list_widget)
+        root.addWidget(self._strip)
 
-    def _update_toolbar_state(self, *_args) -> None:
-        has_selection = self._stock_list.currentRow() >= 0
-        self._remove_btn.setEnabled(has_selection)
-        item = self._stock_list.currentItem() if has_selection else None
-        is_wagon = bool(item) and item.data(Qt.ItemDataRole.UserRole).kind == "Wagon"
-        self._flip_btn.setEnabled(has_selection and is_wagon)
+    # ── Selection → preview / add ────────────────────────────────────────
+
+    def _on_content_selected(self, entry: StockEntry | None) -> None:
+        self._catalog.set_has_current(entry is not None)
+        if entry is None:
+            self._preview.clear()
+        else:
+            self._preview.show_stock(entry.kind, entry.name, entry.folder)
+
+    def _on_catalog_selected(self, stock) -> None:
+        if stock is not None:
+            self._preview.show_stock(*stock)
+        else:
+            self._on_content_selected(self._content.current_entry())
+
+    def _on_add_requested(self, position: str, kind: str, name: str, folder: str, qty: int) -> None:
+        self._content.insert_stock(position, kind, name, folder, qty)
 
     def _mark_dirty(self, *_args) -> None:
         self._dirty = True
-
-    # ── Editing actions ──────────────────────────────────────────────────
-
-    def _add_stock(self, kind: str) -> None:
-        if not self._file_service:
-            return
-        current_row = self._stock_list.currentRow()
-        dlg = AddStockDialog(kind, self._file_service, has_current=current_row >= 0, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        selected = dlg.selected_stock()
-        if not selected:
-            return
-        name, folder, qty, position = selected
-        insert_at = {
-            "start": 0,
-            "end": self._stock_list.count(),
-            "current": current_row + 1,
-        }[position]
-        for i in range(qty):
-            entry = StockEntry(kind=kind, name=name, folder=folder, uid=None, flip=False)
-            item = QListWidgetItem(stock_icon(entry.kind), stock_row_text(entry))
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self._stock_list.insertItem(insert_at + i, item)
-        self._mark_dirty()
-
-    def _remove_selected(self) -> None:
-        row = self._stock_list.currentRow()
-        if row < 0:
-            return
-        self._stock_list.takeItem(row)
-        self._mark_dirty()
-        self._update_toolbar_state()
-
-    def _toggle_flip(self) -> None:
-        item = self._stock_list.currentItem()
-        if not item:
-            return
-        entry: StockEntry = item.data(Qt.ItemDataRole.UserRole)
-        if entry.kind != "Wagon":
-            return
-        entry.flip = not entry.flip
-        item.setData(Qt.ItemDataRole.UserRole, entry)
-        item.setText(stock_row_text(entry))
-        self._mark_dirty()
 
     # ── Create ──────────────────────────────────────────────────────────────
 
@@ -187,10 +165,7 @@ class NewConsistPage(QWidget):
             )
             return
         display_name = self._display_edit.text().strip()
-        entries = [
-            self._stock_list.item(i).data(Qt.ItemDataRole.UserRole)
-            for i in range(self._stock_list.count())
-        ]
+        entries = self._content.entries()
         if not entries:
             self._status_lbl.setText(
                 f"<span style='color:{theme.WARNING};'>A consist must have at least one item</span>"
@@ -211,8 +186,7 @@ class NewConsistPage(QWidget):
             self._dirty = False
             self._name_edit.clear()
             self._display_edit.clear()
-            self._stock_list.clear()
-            self._update_toolbar_state()
+            self._content.clear()
             self.status_message.emit(result.message)
 
     def _on_create_error(self, msg: str) -> None:
@@ -223,14 +197,13 @@ class NewConsistPage(QWidget):
         self._back_btn.setEnabled(not busy)
         self._name_edit.setEnabled(not busy)
         self._display_edit.setEnabled(not busy)
-        for w in (self._add_engine_btn, self._add_wagon_btn, self._remove_btn,
-                  self._flip_btn, self._create_btn, self._stock_list):
-            w.setEnabled(not busy)
+        self._create_btn.setEnabled(not busy)
+        self._content.set_editable(not busy)
+        self._catalog.set_editable(not busy)
         if busy:
             self._overlay.start(message)
         else:
             self._overlay.stop()
-            self._update_toolbar_state()
 
     # ── Navigation ────────────────────────────────────────────────────────
 

@@ -1,14 +1,17 @@
 from __future__ import annotations
+import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
+    QVBoxLayout, QWidget,
 )
 
 from ui import theme
-from ui.widgets import InfoBar, SectionTitle, Separator
+from ui.widgets import InfoBar, SectionTitle, Separator, Worker
 
 
 class SettingsPage(QWidget):
@@ -18,11 +21,23 @@ class SettingsPage(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._settings = None
+        self._cache_builder = None
+        self._disk_cache = None
+        self._cache_worker: Worker | None = None
+        self._cache_running = False       # set before the thread actually starts
+        self._cache_cancel = threading.Event()
         self._build_ui()
+        QApplication.instance().aboutToQuit.connect(self._stop_cache_build_on_exit)
 
     def set_settings_service(self, settings) -> None:
         self._settings = settings
         self._load()
+
+    def set_cache_builder(self, builder, disk_cache) -> None:
+        self._cache_builder = builder
+        self._disk_cache = disk_cache
+        self._refresh_cache_stats()
+        self._update_cache_buttons()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -63,6 +78,49 @@ class SettingsPage(QWidget):
         pref_form.addRow("", self._auto_backup_cb)
         root.addWidget(pref_group)
 
+        # ── Preview cache ─────────────────────────────────────────────────
+        cache_group = QGroupBox("Preview Cache")
+        cache_lay = QVBoxLayout(cache_group)
+        cache_lay.setSpacing(10)
+        cache_lay.setContentsMargins(16, 20, 16, 16)
+        blurb = QLabel(
+            "Pre-render every engine and wagon in TRAINSET so stock previews and the "
+            "consist view open instantly. It runs in the background, can be stopped at "
+            "any time, and picks up where it left off. Previews you view are cached "
+            "automatically even if you never run this."
+        )
+        blurb.setWordWrap(True)
+        blurb.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 12px;")
+        cache_lay.addWidget(blurb)
+
+        self._cache_stats_lbl = QLabel("")
+        cache_lay.addWidget(self._cache_stats_lbl)
+
+        self._cache_bar = QProgressBar()
+        self._cache_bar.setRange(0, 1000)
+        self._cache_bar.setTextVisible(False)
+        self._cache_bar.setVisible(False)
+        cache_lay.addWidget(self._cache_bar)
+        self._cache_status_lbl = QLabel("")
+        self._cache_status_lbl.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 12px;")
+        self._cache_status_lbl.setWordWrap(True)
+        cache_lay.addWidget(self._cache_status_lbl)
+
+        cache_btns = QHBoxLayout()
+        self._cache_build_btn = QPushButton("Build Full Preview Cache")
+        self._cache_build_btn.setObjectName("primary")
+        self._cache_stop_btn = QPushButton("Stop")
+        self._cache_clear_btn = QPushButton("Clear Cache")
+        self._cache_build_btn.clicked.connect(self._start_cache_build)
+        self._cache_stop_btn.clicked.connect(self._cache_cancel.set)
+        self._cache_clear_btn.clicked.connect(self._clear_cache)
+        cache_btns.addWidget(self._cache_build_btn)
+        cache_btns.addWidget(self._cache_stop_btn)
+        cache_btns.addStretch()
+        cache_btns.addWidget(self._cache_clear_btn)
+        cache_lay.addLayout(cache_btns)
+        root.addWidget(cache_group)
+
         # ── Save button ───────────────────────────────────────────────────
         btn_row = QHBoxLayout()
         self._save_btn = QPushButton("Save Settings")
@@ -76,6 +134,109 @@ class SettingsPage(QWidget):
         root.addStretch()
 
         self._info_bar: InfoBar | None = None
+
+    # ── Preview cache ──────────────────────────────────────────────────────
+
+    def _building(self) -> bool:
+        return self._cache_running
+
+    def _update_cache_buttons(self) -> None:
+        ready = self._cache_builder is not None
+        building = self._building()
+        self._cache_build_btn.setEnabled(ready and not building)
+        self._cache_stop_btn.setEnabled(building)
+        self._cache_clear_btn.setEnabled(ready and not building)
+
+    def _refresh_cache_stats(self) -> None:
+        if not self._disk_cache:
+            self._cache_stats_lbl.setText("Set your MSTS folder above to enable the preview cache.")
+            return
+        count, size = self._disk_cache.stats()
+        self._cache_stats_lbl.setText(
+            f"Cached pictures: <b>{count:,}</b> &nbsp;·&nbsp; disk used: <b>{size / (1024 * 1024):.1f} MB</b>")
+
+    @staticmethod
+    def _fmt_eta(seconds: float) -> str:
+        seconds = int(seconds)
+        h, rem = divmod(seconds, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}h {m:02d}m" if h else (f"{m}m {s:02d}s" if m else f"{s}s")
+
+    def _start_cache_build(self) -> None:
+        if not self._cache_builder or self._building():
+            return
+        self._cache_cancel.clear()
+        self._cache_running = True
+        started = time.time()
+        builder, cancel = self._cache_builder, self._cache_cancel
+        base_done = {"n": None}
+
+        def job(progress=None):
+            def report(done: int, total: int, label: str) -> None:
+                if base_done["n"] is None:
+                    base_done["n"] = done
+                new = done - base_done["n"]          # items actually processed this run
+                rate = new / max(time.time() - started, 1e-6)
+                eta = (total - done) / rate if rate > 0 and new >= 5 else None
+                text = f"{done:,} / {total:,}  ·  {label}" + (f"  ·  about {self._fmt_eta(eta)} left" if eta else "")
+                progress(int(1000 * done / max(total, 1)), text)
+            return builder.run(report, cancel)
+
+        self._cache_bar.setVisible(True)
+        self._cache_bar.setValue(0)
+        self._cache_worker = Worker(job)
+        self._cache_worker.progress.connect(self._on_cache_progress)
+        self._cache_worker.succeeded.connect(self._on_cache_done)
+        self._cache_worker.error.connect(self._on_cache_error)
+        self._update_cache_buttons()
+        self._cache_status_lbl.setText("Scanning TRAINSET…")
+        self._cache_worker.start()
+
+    def _on_cache_progress(self, value: int, text: str) -> None:
+        self._cache_bar.setValue(value)
+        self._cache_status_lbl.setText(text)
+        if value % 20 == 0:
+            self._refresh_cache_stats()
+
+    def _on_cache_done(self, summary) -> None:
+        self._cache_running = False
+        c = summary.counts
+        parts = [f"{c['rendered']:,} rendered", f"{c['cached']:,} already cached"]
+        for key, label in (("no_shape", "missing shape file"), ("placeholder", "AI placeholder"),
+                           ("too_large", "too large"), ("error", "failed")):
+            if c[key]:
+                parts.append(f"{c[key]:,} {label}")
+        head = "Stopped — progress is saved. " if summary.cancelled else "Finished. "
+        self._cache_status_lbl.setText(head + ", ".join(parts) + ".")
+        self._cache_bar.setVisible(summary.cancelled)
+        self._refresh_cache_stats()
+        self._update_cache_buttons()
+        self.status_message.emit("Preview cache " + ("stopped" if summary.cancelled else "build finished"))
+
+    def _on_cache_error(self, message: str) -> None:
+        self._cache_running = False
+        self._cache_status_lbl.setText(f"Cache build failed: {message}")
+        self._cache_bar.setVisible(False)
+        self._update_cache_buttons()
+
+    def _clear_cache(self) -> None:
+        if not self._disk_cache:
+            return
+        if QMessageBox.question(
+            self, "Clear preview cache",
+            "Delete all cached preview pictures? They will be re-rendered as needed "
+            "(or by Build Full Preview Cache).",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        removed = self._disk_cache.clear()
+        self._cache_status_lbl.setText(f"Removed {removed:,} cached pictures.")
+        self._refresh_cache_stats()
+
+    def _stop_cache_build_on_exit(self) -> None:
+        """Never leave the worker processes running (or a QThread alive) at quit."""
+        self._cache_cancel.set()
+        if self._cache_worker is not None and self._cache_worker.isRunning():
+            self._cache_worker.wait(60000)
 
     def _browse(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Select MSTS Root Folder")

@@ -18,6 +18,8 @@ from core.consist_replacer import ConsistReplacer
 from core.activity_deleter import ActivityDeleter
 from core.stock_fixer import StockFixer
 from core.consist_editor import ConsistEditor
+from core.shape_previewer import ShapePreviewer
+from core.preview_cache_builder import PreviewCacheBuilder
 
 from ui.sidebar import Sidebar
 from ui.dashboard_page import DashboardPage
@@ -165,10 +167,16 @@ class MainWindow(QMainWindow):
         consist_editor = ConsistEditor(self._fs, self._backup_svc, self._logger)
         consist_editor_page.set_file_service(self._fs)
         consist_editor_page.set_consist_editor(consist_editor)
+        shape_previewer = ShapePreviewer(self._fs, self._logger)
+        consist_editor_page.set_shape_previewer(shape_previewer)
 
         new_consist_page: NewConsistPage = self._pages["new_consist"]  # type: ignore
         new_consist_page.set_file_service(self._fs)
         new_consist_page.set_consist_editor(consist_editor)
+        new_consist_page.set_shape_previewer(shape_previewer)
+        missing_page.set_shape_previewer(shape_previewer)
+        settings_page: SettingsPage = self._pages["settings"]  # type: ignore
+        settings_page.set_cache_builder(PreviewCacheBuilder(self._fs, self._logger), shape_previewer.disk_cache)
 
         package_page: PackagePage = self._pages["package"]  # type: ignore
         packager = ActivityPackager(self._fs, self._logger)

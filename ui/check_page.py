@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui import theme
+from ui.shape_preview_widget import ShapePreviewWidget
 from ui.widgets import BusyOverlay, COMBO_SEARCH_ROLE, LogPanel, make_combo_searchable, ProgressPanel, SectionTitle, Separator, Worker
 from core.activity_checker import CheckStatus, DependencyReport, StaticConsistDependency, TrainDependency
 
@@ -321,7 +322,7 @@ def build_dependency_tree(tree: QTreeWidget, report: DependencyReport) -> None:
 class FixStockDialog(QDialog):
     """Popup to replace a missing engine or wagon reference in one or all consists."""
 
-    def __init__(self, missing_item: dict, file_service, stock_fixer, parent=None) -> None:
+    def __init__(self, missing_item: dict, file_service, stock_fixer, parent=None, previewer=None) -> None:
         super().__init__(parent)
         self._item   = missing_item
         self._fs     = file_service
@@ -342,7 +343,7 @@ class FixStockDialog(QDialog):
         )
 
         self.setWindowTitle("Fix Missing Stock")
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(780)
         self.setModal(True)
 
         layout = QVBoxLayout(self)
@@ -422,6 +423,12 @@ class FixStockDialog(QDialog):
         make_combo_searchable(self._combo, search_role=COMBO_SEARCH_ROLE)
         layout.addWidget(self._combo)
 
+        # Large preview of whichever replacement is highlighted, TSRE-style
+        self._preview = ShapePreviewWidget()
+        self._preview.set_previewer(previewer)
+        layout.addWidget(self._preview)
+        self._combo.currentIndexChanged.connect(self._on_combo_changed)
+
         # ── Status label ──────────────────────────────────────────────────
         self._status_lbl = QLabel("")
         self._status_lbl.setWordWrap(True)
@@ -456,6 +463,13 @@ class FixStockDialog(QDialog):
 
         self._overlay = BusyOverlay(self)
 
+    def _on_combo_changed(self, idx: int) -> None:
+        data = self._combo.itemData(idx) if idx >= 0 else None
+        if data:
+            self._preview.show_stock(self._kind.capitalize(), data[0], data[1])
+        else:
+            self._preview.clear()
+
     def _repopulate_combo(self, *_args) -> None:
         type_filter = self._type_filter.currentText() if self._type_filter else "All Types"
         items = self._available
@@ -473,6 +487,8 @@ class FixStockDialog(QDialog):
         self._combo.setCurrentIndex(-1)
         self._combo.clearEditText()
         self._combo.blockSignals(False)
+        if hasattr(self, "_preview"):
+            self._preview.clear()
 
         if not items:
             placeholder = "No matching stock found" if self._available else (
@@ -755,6 +771,7 @@ class MissingDependenciesPage(QWidget):
         super().__init__(parent)
         self._file_service = None
         self._stock_fixer  = None
+        self._previewer    = None
         self._replacer     = None
         self._checker      = None
         self._report: DependencyReport | None = None
@@ -768,6 +785,9 @@ class MissingDependenciesPage(QWidget):
 
     def set_stock_fixer(self, fixer) -> None:
         self._stock_fixer = fixer
+
+    def set_shape_previewer(self, previewer) -> None:
+        self._previewer = previewer
 
     def set_replacer(self, replacer) -> None:
         self._replacer = replacer
@@ -891,7 +911,8 @@ class MissingDependenciesPage(QWidget):
                 self._tree.setItemWidget(row, 3, btn)
 
     def _open_fix_dialog(self, missing_item: dict) -> None:
-        dlg = FixStockDialog(missing_item, self._file_service, self._stock_fixer, parent=self)
+        dlg = FixStockDialog(missing_item, self._file_service, self._stock_fixer, parent=self,
+                             previewer=self._previewer)
         dlg.exec()
         self._refresh_after_fix()
 
