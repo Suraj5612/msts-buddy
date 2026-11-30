@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from services.file_service import FileService, _read_msts_file_with_encoding
+from services.file_service import FileService, _read_msts_file_for_edit, _write_msts_file
 from services.backup_service import BackupService
 from services.logger_service import LoggerService
 
@@ -27,7 +27,24 @@ def _stock_pattern(keyword: str, name: str, folder: str) -> re.Pattern:
 
 
 def _quoted_if_needed(value: str) -> str:
-    return f'"{value}"' if re.search(r'\s', value) else value
+    # Spaces and brackets would otherwise break the parenthesised file format.
+    return f'"{value}"' if re.search(r'[\s()]', value) else value
+
+
+@dataclass
+class StockEdit:
+    """One stock reference to swap inside a consist or activity file."""
+    kind: str            # "engine" or "wagon"
+    old_name: str
+    old_folder: str
+    new_name: str
+    new_folder: str
+
+
+@dataclass
+class BulkEditResult:
+    updated: list[Path] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 class StockFixer:
@@ -83,6 +100,44 @@ class StockFixer:
             self._log.info(f"StockFix: replaced {old_name} → {new_name} in {act_path.name} (static consists)")
         return result
 
+    def apply_edits(self, edits: dict[Path, list[StockEdit]], operation: str) -> BulkEditResult:
+        """Make many replacements across many files, with one backup holding
+        every file that is about to change."""
+        result = BulkEditResult()
+        pending: dict[Path, tuple[str, str]] = {}   # path -> (new_text, encoding)
+        for path, file_edits in edits.items():
+            try:
+                text, encoding = _read_msts_file_for_edit(path)
+            except OSError as e:
+                result.errors.append(f"{path.name}: {e}")
+                continue
+            new_text = text
+            for edit in file_edits:
+                keyword = "EngineData" if edit.kind == "engine" else "WagonData"
+                pattern = _stock_pattern(keyword, edit.old_name, edit.old_folder)
+                name = _quoted_if_needed(edit.new_name)
+                folder = _quoted_if_needed(edit.new_folder)
+                new_text, count = pattern.subn(
+                    lambda m: f"{m.group(1)}{name}{m.group(2)}{folder}{m.group(3)}", new_text)
+                if not count:
+                    result.errors.append(f"{path.name}: {edit.old_name} not found in file")
+            if new_text != text:
+                pending[path] = (new_text, encoding)
+
+        if not pending:
+            return result
+        # Nothing is written unless this backup succeeds.
+        self._backup.backup_files(list(pending), operation)
+        for path, (new_text, encoding) in pending.items():
+            try:
+                _write_msts_file(path, new_text, encoding)
+                result.updated.append(path)
+                self._log.info(f"{operation}: updated {path.name}")
+            except OSError as e:
+                result.errors.append(f"{path.name}: {e}")
+                self._log.error(f"{operation}: could not write {path.name}: {e}")
+        return result
+
     def replace_in_all_consists(
         self,
         old_name: str,
@@ -104,7 +159,7 @@ class StockFixer:
         pending: dict[Path, tuple[str, str]] = {}  # con_path -> (new_text, encoding)
         for con_path in self._fs.list_consist_files():
             try:
-                text, encoding = _read_msts_file_with_encoding(con_path)
+                text, encoding = _read_msts_file_for_edit(con_path)
             except Exception:
                 continue
             if not text or not pattern.search(text):
@@ -125,7 +180,7 @@ class StockFixer:
         for con_path in affected:
             new_text, encoding = pending[con_path]
             try:
-                con_path.write_text(new_text, encoding=encoding)
+                _write_msts_file(con_path, new_text, encoding)
                 result.updated.append(con_path.name)
                 self._log.info(f"StockFix: replaced {old_name} → {new_name} in {con_path.name}")
             except OSError as e:
@@ -153,13 +208,13 @@ class StockFixer:
         name_repl = _quoted_if_needed(new_name)
         folder_repl = _quoted_if_needed(new_folder)
         try:
-            text, encoding = _read_msts_file_with_encoding(con_path)
+            text, encoding = _read_msts_file_for_edit(con_path)
             new_text = pattern.sub(
                 lambda m: f"{m.group(1)}{name_repl}{m.group(2)}{folder_repl}{m.group(3)}", text
             )
             if new_text == text:
                 return False, "Stock reference not found in file"
-            con_path.write_text(new_text, encoding=encoding)
+            _write_msts_file(con_path, new_text, encoding)
             return True, f"Updated {con_path.name}"
         except OSError as e:
             return False, str(e)

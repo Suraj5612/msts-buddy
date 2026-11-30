@@ -17,6 +17,9 @@ from core.activity_packager import ActivityPackager
 from core.consist_replacer import ConsistReplacer
 from core.activity_deleter import ActivityDeleter
 from core.stock_fixer import StockFixer
+from core.auto_fixer import AutoFixer
+from core.support_desk import SupportDesk
+from services.license_service import LicenseService
 from core.consist_editor import ConsistEditor
 from core.shape_previewer import ShapePreviewer
 from core.preview_cache_builder import PreviewCacheBuilder
@@ -109,6 +112,10 @@ class MainWindow(QMainWindow):
         settings_page.settings_saved.connect(self._on_settings_saved)
         settings_page.status_message.connect(self._show_status)
 
+        # Support tickets need only the activation, not a configured MSTS folder
+        support_page: SupportPage = self._pages["support"]  # type: ignore
+        support_page.set_support_desk(SupportDesk(LicenseService.instance()))
+
         # Wire status signals for all pages that have them
         for pid, page in self._pages.items():
             if hasattr(page, "status_message"):
@@ -162,6 +169,7 @@ class MainWindow(QMainWindow):
         missing_page.set_stock_fixer(stock_fixer)
         missing_page.set_replacer(replacer)
         missing_page.set_checker(checker)
+        missing_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
 
         consist_editor_page: ConsistEditorPage = self._pages["consist_editor"]  # type: ignore
         consist_editor = ConsistEditor(self._fs, self._backup_svc, self._logger)

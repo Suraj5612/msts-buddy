@@ -3,8 +3,10 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal, QThread, QTimer, QEvent, QMargins, QSortFilterProxyModel
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QCompleter, QDialog, QFrame, QHBoxLayout,
-    QLabel, QProgressBar, QPushButton, QStyle, QTextEdit, QVBoxLayout, QWidget,
+    QHeaderView, QLabel, QProgressBar, QPushButton, QStyle, QTableWidget, QTextEdit,
+    QVBoxLayout, QWidget,
 )
+from pathlib import Path
 from typing import Callable
 from ui import theme
 
@@ -223,7 +225,7 @@ class Card(QFrame):
                 border: 1px solid {theme.BORDER};
                 border-radius: 10px;
             }}
-            QLabel, ProgressPanel {{ background: transparent; }}
+            QLabel, QCheckBox, ProgressPanel {{ background: transparent; }}
         """)
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(16, 14, 16, 14)
@@ -235,6 +237,135 @@ class Card(QFrame):
         self.header.addWidget(heading)
         self.header.addStretch()
         self.body.addLayout(self.header)
+
+
+def make_table(headers: list[str]) -> QTableWidget:
+    """Read-only, row-selecting table with left-aligned headers; columns share
+    the width equally until the caller sets its own resize modes."""
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.verticalHeader().setVisible(False)
+    table.verticalHeader().setDefaultSectionSize(34)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    header = table.horizontalHeader()
+    header.setHighlightSections(False)
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    return table
+
+
+def set_danger_enabled(button: QPushButton, enabled: bool) -> None:
+    """Enable a destructive button, giving it the red style only while it can
+    be clicked (the red style looks clickable even when disabled)."""
+    button.setEnabled(enabled)
+    name = "danger" if enabled else ""
+    if button.objectName() != name:
+        button.setObjectName(name)
+        button.style().unpolish(button)
+        button.style().polish(button)
+
+
+class ActivityPicker(Card):
+    """Card for choosing a route and one of its activities.
+
+    With `auto_select` the first activity is chosen as soon as a route is;
+    without it the user has to pick one (used where the choice is destructive).
+    `changed` fires once whenever the effective selection may have changed."""
+
+    changed = Signal()
+
+    def __init__(self, title: str, auto_select: bool = True,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(title, parent)
+        self._fs = None
+        self._auto_select = auto_select
+        self._paths: dict[str, Path] = {}
+
+        self._refresh_btn = QPushButton("⟳  Refresh")
+        self._refresh_btn.setToolTip("Reload routes and activities from disk")
+        self._refresh_btn.clicked.connect(self._reload_from_disk)
+        self.header.addWidget(self._refresh_btn)
+
+        self._route_cb = QComboBox()
+        self._route_cb.setPlaceholderText("Select route…")
+        self._activity_cb = QComboBox()
+        self._activity_cb.setPlaceholderText("Select activity…")
+        for caption, combo in (("Route", self._route_cb), ("Activity", self._activity_cb)):
+            label = QLabel(caption)
+            label.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px;")
+            combo.setMinimumHeight(34)
+            # Long activity names must not widen the column they sit in.
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.body.addWidget(label)
+            self.body.addWidget(combo)
+        self._route_cb.currentIndexChanged.connect(self._on_route_changed)
+        self._activity_cb.currentIndexChanged.connect(lambda _i: self.changed.emit())
+
+    def set_file_service(self, fs) -> None:
+        self._fs = fs
+        self.reload()
+
+    def route(self) -> str:
+        return self._route_cb.currentText() if self._route_cb.currentIndex() >= 0 else ""
+
+    def activity(self) -> str:
+        return self._activity_cb.currentText() if self._activity_cb.currentIndex() >= 0 else ""
+
+    def activity_path(self) -> Path | None:
+        return self._paths.get(self.activity())
+
+    def clear_activity(self) -> None:
+        self._activity_cb.setCurrentIndex(-1)
+
+    def set_busy(self, busy: bool) -> None:
+        for widget in (self._route_cb, self._activity_cb, self._refresh_btn):
+            widget.setEnabled(not busy)
+
+    def reload(self) -> None:
+        """Re-list routes and activities, keeping the selection where possible."""
+        route, activity = self.route(), self.activity()
+        self._route_cb.blockSignals(True)
+        self._route_cb.clear()
+        if self._fs:
+            for r in self._fs.get_routes():
+                self._route_cb.addItem(r.name)
+        index = self._route_cb.findText(route) if route else -1
+        if index < 0 and self._route_cb.count():
+            index = 0
+        self._route_cb.setCurrentIndex(index)
+        self._route_cb.blockSignals(False)
+        self._fill_activities(activity if self.route() == route else "")
+
+    def _reload_from_disk(self) -> None:
+        if self._fs:
+            self._fs.invalidate_cache()
+        self.reload()
+
+    def _on_route_changed(self, _index: int) -> None:
+        self._fill_activities("")
+
+    def _fill_activities(self, keep: str) -> None:
+        self._activity_cb.blockSignals(True)
+        self._activity_cb.clear()
+        self._paths.clear()
+        if self._fs and self.route():
+            for act in self._fs.list_activity_files(self.route()):
+                self._activity_cb.addItem(act.stem)
+                self._paths[act.stem] = act
+        index = self._activity_cb.findText(keep) if keep else -1
+        if index < 0 and self._auto_select and self._activity_cb.count():
+            index = 0
+        self._activity_cb.setCurrentIndex(index)
+        self._activity_cb.setPlaceholderText(
+            "Select activity…" if self._paths else "No activities in this route")
+        self._activity_cb.blockSignals(False)
+        self.changed.emit()
 
 
 class ScreenFittedDialog(QDialog):
@@ -289,6 +420,10 @@ class Worker(QThread):
     error = Signal(str)
 
     _active: set["Worker"] = set()
+
+    @classmethod
+    def any_running(cls) -> bool:
+        return any(worker.isRunning() for worker in list(cls._active))
 
     def __init__(self, func: Callable, *args, **kwargs) -> None:
         super().__init__()
@@ -353,6 +488,7 @@ class BusyOverlay(QWidget):
         bar.setRange(0, 0)  # indeterminate
         bar.setTextVisible(False)
         bar.setFixedHeight(8)
+        self._bar = bar
 
         card_lay.addWidget(self._label)
         card_lay.addWidget(bar)
@@ -367,7 +503,14 @@ class BusyOverlay(QWidget):
             self.setGeometry(self.parent().rect())
         return super().eventFilter(obj, event)
 
+    def set_progress(self, percent: int, message: str) -> None:
+        """Switch the bar from "busy" to a real percentage and update the text."""
+        self._bar.setRange(0, 100)
+        self._bar.setValue(percent)
+        self._label.setText(message)
+
     def start(self, message: str = "Please wait…") -> None:
+        self._bar.setRange(0, 0)
         self._label.setText(message)
         self.setGeometry(self.parent().rect())
         self.raise_()

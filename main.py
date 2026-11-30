@@ -11,8 +11,9 @@ from PySide6.QtCore import Qt
 
 from ui.main_window import MainWindow
 from ui.splash_screen import SplashScreen
-from ui.license_dialog import LicenseDialog
+from ui.license_dialog import LicenseDialog, RevocationCheck
 from ui.theme import STYLESHEET
+from services.license_service import LicenseService
 
 
 def main() -> None:
@@ -28,17 +29,18 @@ def main() -> None:
     def _show_main_window() -> None:
         from services.settings_service import SettingsService
 
-        # Paid tool — a valid, location-bound license key is required on
-        # every launch. A saved key is re-checked against the license
-        # server (see ui/license_dialog.py, services/license_service.py);
-        # an explicit rejection (revoked, or now used from a different
-        # location) clears it and re-prompts, so a settings.json copied to
-        # another machine doesn't silently grant access.
-        saved_key = SettingsService.instance().get_license_key()
-        if LicenseDialog(saved_key=saved_key).exec() != QDialog.DialogCode.Accepted:
+        # Paid tool — a license key activated for this PC is required (see
+        # services/license_service.py). A stored activation is verified
+        # locally, so the app opens without internet; only a PC with no valid
+        # activation is asked for email and key.
+        activation = LicenseService.instance().load_activation()
+        if activation is None and LicenseDialog().exec() != QDialog.DialogCode.Accepted:
             sys.exit(0)
 
         window.showMaximized()
+        if activation is not None:
+            # Catches revoked keys when internet is available.
+            RevocationCheck(window, activation)
         # Navigate to settings on first run
         if not SettingsService.instance().is_configured():
             window._navigate("settings")  # noqa: SLF001

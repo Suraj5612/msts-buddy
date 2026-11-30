@@ -6,12 +6,13 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
+    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QScrollArea, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from ui import theme
+from ui.auto_fix_dialog import AutoFixResultDialog
 from ui.shape_preview_widget import ShapePreviewWidget
 from ui.widgets import (
     BusyOverlay, Card, InfoBar, ProgressPanel, ScreenFittedDialog, SectionTitle,
@@ -762,9 +763,11 @@ class MissingDependenciesPage(QWidget):
         self._previewer    = None
         self._replacer     = None
         self._checker      = None
+        self._auto_fixer   = None
         self._report: DependencyReport | None = None
         self._act_path: Path | None = None
         self._refresh_worker: Worker | None = None
+        self._fix_worker: Worker | None = None
         self._build_ui()
         self._overlay = BusyOverlay(self)
 
@@ -783,6 +786,10 @@ class MissingDependenciesPage(QWidget):
     def set_checker(self, checker) -> None:
         self._checker = checker
 
+    def set_auto_fixer(self, auto_fixer) -> None:
+        self._auto_fixer = auto_fixer
+        self._update_auto_fix_button()
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 24)
@@ -791,8 +798,14 @@ class MissingDependenciesPage(QWidget):
         header_row = QHBoxLayout()
         header_row.addWidget(SectionTitle(
             "Missing Dependencies", "Every dependency the last check could not resolve"), 1)
+        self._auto_fix_btn = QPushButton("⚡  Auto Fix")
+        self._auto_fix_btn.setObjectName("primary")
+        self._auto_fix_btn.setToolTip(
+            "Replace missing engines and wagons with matching stock from your trainset")
+        self._auto_fix_btn.setEnabled(False)
+        self._auto_fix_btn.clicked.connect(self._run_auto_fix)
+        header_row.addWidget(self._auto_fix_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self._back_btn = QPushButton("← Back to Check")
-        self._back_btn.setObjectName("primary")
         self._back_btn.clicked.connect(self.back_requested.emit)
         header_row.addWidget(self._back_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(header_row)
@@ -956,6 +969,72 @@ class MissingDependenciesPage(QWidget):
         self._banner.show()
         self._apply_filter()
         self._sync_expand_button()
+        self._update_auto_fix_button()
+
+    def _missing_stock_count(self) -> int:
+        """Distinct missing engines and wagons — what Auto Fix works on."""
+        if not self._report:
+            return 0
+        return len({(m["type"], m["stock_name"], m["stock_folder"])
+                    for m in self._report.missing
+                    if m["type"] in ("missing_engine", "missing_wagon")})
+
+    def _update_auto_fix_button(self) -> None:
+        self._auto_fix_btn.setEnabled(
+            self._auto_fixer is not None and self._missing_stock_count() > 0)
+
+    # ── Auto Fix ──────────────────────────────────────────────────────────
+
+    def _run_auto_fix(self) -> None:
+        count = self._missing_stock_count()
+        if not self._auto_fixer or not count:
+            return
+        if self._fix_worker and self._fix_worker.isRunning():
+            return
+        reply = QMessageBox.question(
+            self, "Auto Fix",
+            f"Look for matching stock in your trainset for {count} missing "
+            f"engine{'s' if count != 1 else ''} / wagons, and replace them in the consists "
+            "this activity uses?\n\n"
+            "Only certain matches are replaced. A backup is saved first.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        report = self._report
+        fixer = self._auto_fixer
+        self._back_btn.setEnabled(False)
+        self._auto_fix_btn.setEnabled(False)
+        self._overlay.start("Fixing consists, please wait…")
+        self._fix_worker = Worker(lambda progress=None: fixer.fix(report, progress))
+        self._fix_worker.progress.connect(self._on_auto_fix_progress)
+        self._fix_worker.succeeded.connect(self._on_auto_fix_done)
+        self._fix_worker.error.connect(self._on_auto_fix_error)
+        self._fix_worker.start()
+
+    def _on_auto_fix_progress(self, percent: int, message: str) -> None:
+        self._overlay.set_progress(percent, f"Fixing consists, please wait…\n{message}")
+
+    def _on_auto_fix_done(self, result) -> None:
+        self._overlay.stop()
+        self._back_btn.setEnabled(True)
+        self.status_message.emit(
+            f"Auto Fix: {len(result.replaced)} replaced, "
+            f"{len(result.left)} left to fix manually")
+        AutoFixResultDialog(result, parent=self).exec()
+        self._update_auto_fix_button()
+        self._refresh_after_fix()
+
+    def _on_auto_fix_error(self, msg: str) -> None:
+        self._overlay.stop()
+        self._back_btn.setEnabled(True)
+        self.status_message.emit(f"Auto Fix failed: {msg}")
+        QMessageBox.warning(
+            self, "Auto Fix failed",
+            f"{msg}\n\nIf any files were changed, their originals are in Backup Manager.")
+        self._refresh_after_fix()
 
     def _update_stats(self, items: list[dict]) -> None:
         def count(*types: str) -> str:

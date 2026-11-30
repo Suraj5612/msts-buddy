@@ -11,20 +11,45 @@ from models.route import Route
 _MSTS_ENCODINGS = ("utf-16", "utf-8-sig", "windows-1252", "latin-1")
 
 
-def _read_msts_file_with_encoding(path: Path) -> tuple[str, str]:
-    """Read an MSTS file, trying UTF-16 first (MSTS binary-text format uses UTF-16 LE
-    with BOM). Returns (text, encoding_used) so a writer can round-trip the same
-    encoding — most MSTS-aware tools (e.g. TSRE) require the original UTF-16 form and
-    will show a file as blank/corrupt if it gets rewritten as UTF-8."""
+def _has_utf8_bom(path: Path) -> bool:
+    with open(path, "rb") as f:
+        return f.read(3) == b"\xef\xbb\xbf"
+
+
+def _read_msts_file_for_edit(path: Path) -> tuple[str, str]:
+    """For code that rewrites a file: the text exactly as stored (line endings
+    untouched) and its encoding. Save it with _write_msts_file so that only the
+    intended characters change.
+
+    UTF-16 is tried first (MSTS binary-text format uses UTF-16 LE with BOM) —
+    most MSTS-aware tools (e.g. TSRE) require the original encoding and will
+    show a file as blank/corrupt, or crash, if it gets rewritten differently."""
     for enc in _MSTS_ENCODINGS:
         try:
-            text = path.read_text(encoding=enc)
+            with open(path, encoding=enc, newline="") as f:
+                text = f.read()
             # Sanity check: decoded text should not be mostly null/space padding
             if text and text.count("\x00") / max(len(text), 1) < 0.1:
+                # "utf-8-sig" also reads files that have no BOM, but writing with
+                # it would add one, and TSRE crashes on a BOM before "SIMISA".
+                if enc == "utf-8-sig" and not _has_utf8_bom(path):
+                    enc = "utf-8"
                 return text, enc
         except (UnicodeDecodeError, OSError, ValueError):
             continue
     return "", _MSTS_ENCODINGS[0]
+
+
+def _write_msts_file(path: Path, text: str, encoding: str) -> None:
+    with open(path, "w", encoding=encoding, newline="") as f:
+        f.write(text)
+
+
+def _read_msts_file_with_encoding(path: Path) -> tuple[str, str]:
+    """For parsing: like _read_msts_file_for_edit but with every line ending
+    normalised to "\\n". Do not write this text back to the file."""
+    text, encoding = _read_msts_file_for_edit(path)
+    return text.replace("\r\n", "\n").replace("\r", "\n"), encoding
 
 
 def _read_msts_file(path: Path) -> str:
@@ -551,7 +576,7 @@ class FileService:
         ValueError if the file can't be read/decoded or has no TrainCfg
         block; callers are expected to have already confirmed the consist
         parses (see parse_consist_ordered) before offering to save it."""
-        text, encoding = _read_msts_file_with_encoding(con_path)
+        text, encoding = _read_msts_file_for_edit(con_path)
         if not text:
             raise ValueError(f"Could not read or decode {con_path.name}")
 
@@ -602,7 +627,7 @@ class FileService:
             new_text, count=1, flags=re.IGNORECASE,
         )
 
-        con_path.write_text(new_text, encoding=encoding)
+        _write_msts_file(con_path, new_text, encoding)
 
     def create_consist_file(self, name: str, display_name: str, entries: list[StockEntry]) -> Path:
         """Create a brand-new .con file in TRAINS\\CONSISTS from scratch, in
@@ -641,7 +666,7 @@ class FileService:
             lines.append(stock_lines)
         lines += ["\t)", ")", ""]
 
-        con_path.write_text(eol.join(lines), encoding="utf-16")
+        _write_msts_file(con_path, eol.join(lines), "utf-16")
         return con_path
 
     # ── File type detection (for installer) ──────────────────────────────

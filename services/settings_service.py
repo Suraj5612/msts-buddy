@@ -68,9 +68,3 @@ class SettingsService:
 
     def get_auto_backup(self) -> bool:
         return bool(self._data.get("auto_backup", True))
-
-    def get_license_key(self) -> str:
-        return self._data.get("license_key", "")
-
-    def set_license_key(self, key: str) -> None:
-        self.set("license_key", key)

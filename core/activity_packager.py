@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -18,6 +19,36 @@ from core.activity_checker import DependencyResolver
 
 
 ProgressCallback = Callable[[int, str], None]
+
+
+@dataclass
+class StockRequirement:
+    """One distinct engine or wagon named in a package's stock report."""
+    kind: str            # "Engine" or "Wagon"
+    name: str
+    folder: str
+    missing: bool
+
+
+# Matches the stock lines written by ActivityPackager.package().
+_STOCK_LINE = re.compile(r"^\s*\[(ENG|WAG)\] (.*?)  \((.*)\)((?:  \[\w+\])*)$")
+
+
+def parse_stock_report(report: str) -> list[StockRequirement]:
+    """The report's stock with repeats merged (many trains share the same
+    units): missing items first, then engines before wagons, by name."""
+    found: dict[tuple[str, str, str], StockRequirement] = {}
+    for line in report.splitlines():
+        match = _STOCK_LINE.match(line)
+        if not match:
+            continue
+        tag, name, folder, flags = match.groups()
+        kind = "Engine" if tag == "ENG" else "Wagon"
+        key = (kind, name.casefold(), folder.casefold())
+        if key not in found:
+            found[key] = StockRequirement(kind, name, folder, "[MISSING]" in flags)
+    return sorted(found.values(),
+                  key=lambda s: (not s.missing, s.kind, s.name.casefold()))
 
 
 _ZIP_FOLDER = {
