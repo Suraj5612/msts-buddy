@@ -462,6 +462,9 @@ class BusyOverlay(QWidget):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        # A plain QWidget ignores a stylesheet background without this flag,
+        # which left the dimmed backdrop invisible.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet("background-color: rgba(8, 9, 12, 150);")
 
         outer = QVBoxLayout(self)

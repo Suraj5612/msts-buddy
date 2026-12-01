@@ -14,7 +14,7 @@ from core.support_desk import (
     TicketList,
 )
 from ui import theme
-from ui.widgets import Card, InfoBar, SectionTitle, Worker, make_table
+from ui.widgets import BusyOverlay, Card, InfoBar, SectionTitle, Worker, make_table
 
 _STATUS_COLORS = {OPEN: theme.WARNING, RESOLVED: theme.SUCCESS, CLOSED: theme.TEXT_MUTED}
 _FILTERS = [("All tickets", None), (OPEN, OPEN), (RESOLVED, RESOLVED), (CLOSED, CLOSED)]
@@ -182,6 +182,8 @@ class SupportPage(QWidget):
         self._detail.addWidget(self._build_conversation_view())
         self._detail.addWidget(self._build_new_form())
         card.body.addWidget(self._detail, 1)
+        # Shown over the conversation while a reply / ticket / status change saves.
+        self._overlay = BusyOverlay(card)
         return card
 
     def _build_conversation_view(self) -> QWidget:
@@ -318,13 +320,17 @@ class SupportPage(QWidget):
         self._placeholder.setText(text)
         self._detail.setCurrentIndex(0)
 
-    def _run(self, work, on_done, busy_text: str) -> None:
-        """Run one server request in the background; only one at a time."""
+    def _run(self, work, on_done, busy_text: str, saving: bool = False) -> None:
+        """Run one server request in the background; only one at a time.
+        `saving` requests (send / submit / status change) also cover the
+        conversation with a loader until the server answers."""
         if self._busy or not self._desk:
             return
         self._busy = True
         self._count_lbl.setText(busy_text)
         self._update_controls()
+        if saving:
+            self._overlay.start(busy_text)
 
         def guarded(progress=None):
             try:
@@ -334,6 +340,7 @@ class SupportPage(QWidget):
 
         def finished(outcome):
             self._busy = False
+            self._overlay.stop()
             ok, value = outcome
             if ok:
                 on_done(value)
@@ -509,7 +516,8 @@ class SupportPage(QWidget):
             return
         ticket_id, text = self._conversation.ticket.id, self._reply_box.toPlainText()
         self._banner.hide()
-        self._run(lambda: self._desk.reply(ticket_id, text), self._on_replied, "Sending…")
+        self._run(lambda: self._desk.reply(ticket_id, text), self._on_replied,
+                  "Sending your reply…", saving=True)
 
     def _on_replied(self, conversation: Conversation) -> None:
         self._reply_box.clear()
@@ -534,7 +542,7 @@ class SupportPage(QWidget):
             return
         self._banner.hide()
         self._run(lambda: self._desk.set_status(ticket_id, status), self._on_status_changed,
-                  "Updating…")
+                  f"Marking ticket {status.lower()}…", saving=True)
 
     def _on_status_changed(self, conversation: Conversation) -> None:
         self._show_conversation(conversation)
@@ -561,7 +569,8 @@ class SupportPage(QWidget):
     def _create_ticket(self) -> None:
         subject, message = self._new_subject.text(), self._new_message.toPlainText()
         self._banner.hide()
-        self._run(lambda: self._desk.create(subject, message), self._on_created, "Submitting…")
+        self._run(lambda: self._desk.create(subject, message), self._on_created,
+                  "Submitting your ticket…", saving=True)
 
     def _on_created(self, conversation: Conversation) -> None:
         self._new_subject.clear()
