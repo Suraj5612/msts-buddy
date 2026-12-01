@@ -24,16 +24,27 @@ def main() -> None:
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
 
+    from services.settings_service import SettingsService
+
+    # Show the splash first, then do the real startup work behind it so the
+    # progress bar reflects actual steps.
+    splash = SplashScreen(version=app.applicationVersion())
+    splash.start()
+
+    splash.set_progress(15, "Loading settings…")
+    configured = SettingsService.instance().is_configured()
+
+    splash.set_progress(35, "Building workspace…")
     window = MainWindow()
 
-    def _show_main_window() -> None:
-        from services.settings_service import SettingsService
+    # Paid tool — a license key activated for this PC is required (see
+    # services/license_service.py). A stored activation is verified
+    # locally, so the app opens without internet; only a PC with no valid
+    # activation is asked for email and key.
+    splash.set_progress(85, "Checking license…")
+    activation = LicenseService.instance().load_activation()
 
-        # Paid tool — a license key activated for this PC is required (see
-        # services/license_service.py). A stored activation is verified
-        # locally, so the app opens without internet; only a PC with no valid
-        # activation is asked for email and key.
-        activation = LicenseService.instance().load_activation()
+    def _show_main_window() -> None:
         if activation is None and LicenseDialog().exec() != QDialog.DialogCode.Accepted:
             sys.exit(0)
 
@@ -42,12 +53,11 @@ def main() -> None:
             # Catches revoked keys when internet is available.
             RevocationCheck(window, activation)
         # Navigate to settings on first run
-        if not SettingsService.instance().is_configured():
+        if not configured:
             window._navigate("settings")  # noqa: SLF001
 
-    splash = SplashScreen()
     splash.finished.connect(_show_main_window)
-    splash.start()
+    splash.finish()
 
     sys.exit(app.exec())
 

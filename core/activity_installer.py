@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -21,6 +22,8 @@ def _configure_rar_tool() -> None:
     if platform.system() != "Windows":
         return
     candidates = [
+        # Bundled into _internal/ by MSTSActivityManager.spec, for PCs without WinRAR.
+        str(Path(getattr(sys, "_MEIPASS", "")) / "UnRAR.exe") if getattr(sys, "frozen", False) else "",
         r"C:\Program Files\WinRAR\UnRAR.exe",
         r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
         r"C:\Program Files\WinRAR\Rar.exe",
