@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import re
+
 from PySide6.QtCore import QByteArray, QMimeData, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+    QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from core.stock_matcher import _TRAIN_NUMBER, signature
 from ui import theme
 from ui.stock_editor_widgets import stock_icon
 from ui.widgets import Worker
@@ -34,6 +37,21 @@ def stock_mime_qty(mime) -> int:
         return max(1, int(parts[3]))
     except (IndexError, ValueError):
         return 1
+
+
+def is_train_board_coach(kind: str, name: str, folder: str) -> bool:
+    """A passenger coach painted for one train (VG_LHB_SLEEPER2_10115): it
+    carries a train number. These are hidden unless a number is searched."""
+    if kind != "Wagon" or not _TRAIN_NUMBER.search(name):
+        return False
+    sig = signature("wagon", name, folder)
+    return sig is not None and sig.category == "coach"
+
+
+# A search token holding a train number, even part-typed: 2+ digits standing
+# on their own ("12", "humsafar_121"). Digits glued to a word ("sleeper2") or a
+# single digit ("ac_3", "sleeper2_2") belong to generic coach names.
+_NUMBER_SEARCH = re.compile(r"(?:^|[^a-z0-9])\d{2,}")
 
 
 class _StockList(QListWidget):
@@ -83,7 +101,8 @@ class StockCatalogPanel(QWidget):
         self._loaded = False
         self._loading = False
         self._worker: Worker | None = None
-        self._items: list[tuple[QListWidgetItem, str, str]] = []   # (item, search text, kind)
+        # (item, search text, kind, is a train-board coach)
+        self._items: list[tuple[QListWidgetItem, str, str, bool]] = []
         self._editable = False
         self._has_current = False
         self._replace_enabled = False
@@ -109,6 +128,14 @@ class StockCatalogPanel(QWidget):
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._apply_filter)
         col.addWidget(self._search)
+
+        self._numbered_cb = QCheckBox("Show train-board coaches")
+        self._numbered_cb.setToolTip(
+            "Coaches painted for one train carry its number (e.g. VG_LHB_SLEEPER2_10115).\n"
+            "They are hidden to keep the list tidy. Type a train number in the search\n"
+            "to find that train's coaches, or tick this to list them all.")
+        self._numbered_cb.toggled.connect(self._apply_filter)
+        col.addWidget(self._numbered_cb)
 
         qty_row = QHBoxLayout()
         qty_row.addWidget(QLabel("Num to add"))
@@ -188,7 +215,7 @@ class StockCatalogPanel(QWidget):
             items = [("Engine", n, f) for n, f in fs.list_all_engines()]
             items += [("Wagon", n, f) for n, f in fs.list_all_wagons()]
             items.sort(key=lambda t: t[1].casefold())
-            return items
+            return [(k, n, f, is_train_board_coach(k, n, f)) for k, n, f in items]
 
         self._worker = Worker(load)
         self._worker.succeeded.connect(self._on_loaded)
@@ -203,12 +230,13 @@ class StockCatalogPanel(QWidget):
         self._list.setUpdatesEnabled(False)
         self._list.clear()
         self._items.clear()
-        for kind, name, folder in items:
+        for kind, name, folder, *rest in items:
+            numbered = rest[0] if rest else is_train_board_coach(kind, name, folder)
             it = QListWidgetItem(stock_icon(kind), name)
             it.setData(Qt.ItemDataRole.UserRole, (kind, name, folder))
             it.setToolTip(f"{kind}: {name}\nFolder: {folder}")
             self._list.addItem(it)
-            self._items.append((it, f"{name} {folder}".casefold(), kind))
+            self._items.append((it, f"{name} {folder}".casefold(), kind, numbered))
         self._list.setUpdatesEnabled(True)
         self._apply_filter()
 
@@ -220,12 +248,21 @@ class StockCatalogPanel(QWidget):
     def _apply_filter(self, *_args) -> None:
         kind_filter = {1: "Engine", 2: "Wagon"}.get(self._type_combo.currentIndex())
         tokens = self._search.text().casefold().split()
-        shown = 0
+        # Train-board coaches only when a train number is searched (or asked for).
+        show_numbered = (self._numbered_cb.isChecked()
+                         or any(_NUMBER_SEARCH.search(t) for t in tokens))
+        matches = [(item, numbered) for item, haystack, kind, numbered in self._items
+                   if (kind_filter is None or kind == kind_filter)
+                   and all(t in haystack for t in tokens)]
+        # A search that only train-board coaches match (e.g. a number being
+        # typed, "..._SLEEPER2_1") shows them rather than an empty list.
+        if tokens and not show_numbered and all(numbered for _i, numbered in matches):
+            show_numbered = True
+        visible = {id(item) for item, numbered in matches if show_numbered or not numbered}
+        shown = len(visible)
         self._list.setUpdatesEnabled(False)
-        for item, haystack, kind in self._items:
-            ok = (kind_filter is None or kind == kind_filter) and all(t in haystack for t in tokens)
-            item.setHidden(not ok)
-            shown += ok
+        for item, *_rest in self._items:
+            item.setHidden(id(item) not in visible)
         self._list.setUpdatesEnabled(True)
         total = len(self._items)
         self._total_lbl.setText(f"Total: {total:,}" if shown == total else f"{shown:,} of {total:,}")
