@@ -185,7 +185,8 @@ class MainWindow(QMainWindow):
         new_consist_page.set_shape_previewer(shape_previewer)
         missing_page.set_shape_previewer(shape_previewer)
         settings_page: SettingsPage = self._pages["settings"]  # type: ignore
-        settings_page.set_cache_builder(PreviewCacheBuilder(self._fs, self._logger), shape_previewer.disk_cache)
+        settings_page.set_cache_builder(PreviewCacheBuilder(self._fs, self._logger), shape_previewer.disk_cache,
+                                        shape_previewer.mesh_cache)
 
         package_page: PackagePage = self._pages["package"]  # type: ignore
         packager = ActivityPackager(self._fs, self._logger)

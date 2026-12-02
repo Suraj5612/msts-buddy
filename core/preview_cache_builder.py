@@ -45,7 +45,7 @@ def _init_worker(root: str) -> None:
     from services import shape_service
     from services.file_service import FileService
     shape_service._MAX_SHAPE_BYTES = _BATCH_MAX_SHAPE_MB * 1024 * 1024
-    _worker["previewer"] = ShapePreviewer(FileService(root), _NullLogger())  # type: ignore[arg-type]
+    _worker["previewer"] = ShapePreviewer(FileService(root), _NullLogger(), persist_meshes=False)  # type: ignore[arg-type]
 
 
 def _render_task(item: Item) -> tuple[Item, str, str]:

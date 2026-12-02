@@ -3,11 +3,13 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
 
 from core.shape_previewer import HERO_H, HERO_W, ShapePreview, ShapePreviewer
+from core.shape_scene import GpuScene
 from ui import theme
 from ui.preview_jobs import PreviewJobs
+from ui.shape_gl_view import ShapeGLView
 
 PREVIEW_BG = "#0a0d12"      # near-black, like TSRE's 3D view
 
@@ -29,12 +31,18 @@ def array_to_pixmap(img: np.ndarray, background: str | None = PREVIEW_BG) -> QPi
 
 
 class ShapePreviewWidget(QWidget):
+    # set False after the first OpenGL failure so every widget falls back to
+    # the static CPU render for the rest of the session
+    gl_enabled = True
+
     """TSRE-style stock preview: a large dark 3D view of one engine/wagon with
     its Name / File / Dir / Shape / Type / Size / Mass underneath.
 
     `show_stock(kind, name, folder)` returns immediately; rendering runs on the
-    shared preview thread pool. A quick draft is shown first, then replaced by
-    the finished image. Results for a superseded selection are discarded."""
+    shared preview thread pool. A cached static picture (if any) is shown at
+    once, then replaced by an interactive GPU 3D view (rotate / pan / zoom)
+    when the model has loaded. Without OpenGL it falls back to the static
+    draft + final CPU render. Results for a superseded selection are discarded."""
 
     def __init__(self, parent: QWidget | None = None, show_info: bool = True) -> None:
         super().__init__(parent)
@@ -55,17 +63,24 @@ class ShapePreviewWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
+        self._stack = QStackedWidget()
+        self._stack.setMinimumWidth(320)
+        self._stack.setFixedHeight(180)
+        self._stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._image = QLabel()
         self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._image.setMinimumWidth(320)
-        self._image.setFixedHeight(180)
-        self._image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._image.setWordWrap(True)
         self._image.setStyleSheet(
             f"background:{PREVIEW_BG}; border:1px solid {theme.BORDER}; border-radius:4px;"
             f"color:{theme.TEXT_MUTED}; padding:12px;"
         )
-        layout.addWidget(self._image)
+        self._stack.addWidget(self._image)
+        self._gl: ShapeGLView | None = None
+        if ShapePreviewWidget.gl_enabled:
+            self._gl = ShapeGLView()
+            self._gl.gl_failed.connect(self._on_gl_failed)
+            self._stack.addWidget(self._gl)
+        layout.addWidget(self._stack)
 
         self._grid_host = QWidget()
         self._grid = QGridLayout(self._grid_host)
@@ -109,6 +124,7 @@ class ShapePreviewWidget(QWidget):
         self._pending = None
         self._debounce.stop()
         self._pixmap = None
+        self._show_label()
         self._image.setPixmap(QPixmap())
         self._image.setText(text)
         self._set_info({})
@@ -120,16 +136,20 @@ class ShapePreviewWidget(QWidget):
             return
         self._gen += 1
         self._note.setText("")
+        self._show_label()
         cached = self._previewer.peek_memory(kind, name, folder)
-        if cached is not None:
+        if cached is not None and not self._use_gl():
             self._debounce.stop()
             self._pending = None
             self._set_info(self._previewer.info(kind, name, folder))
             self._show_preview(cached)
             return
-        self._pixmap = None
-        self._image.setPixmap(QPixmap())
-        self._image.setText("Rendering preview…")
+        if cached is not None:              # instant picture while the 3D model loads
+            self._show_preview(cached)
+        else:
+            self._pixmap = None
+            self._image.setPixmap(QPixmap())
+            self._image.setText("Loading 3D view…" if self._use_gl() else "Rendering preview…")
         self._set_info({"Name": name, "Dir Name": folder})
         self._pending = (kind, name, folder)
         self._debounce.start()
@@ -144,6 +164,14 @@ class ShapePreviewWidget(QWidget):
             return
         kind, name, folder = self._pending
         previewer = self._previewer
+
+        if self._use_gl():
+            def gl_job(emit):
+                emit(("info", previewer.info(kind, name, folder)))
+                return previewer.load_scene(kind, name, folder)
+
+            self._jobs.submit(self._token(), gl_job, priority=10)
+            return
 
         def job(emit):
             emit(("info", previewer.info(kind, name, folder)))
@@ -170,9 +198,45 @@ class ShapePreviewWidget(QWidget):
         if error:
             self._pixmap = None
             self._image.setPixmap(QPixmap())
+            self._show_label()
             self._image.setText(f"No preview available\n\n{error}")
             return
+        if isinstance(result, GpuScene):
+            if self._gl is None:            # GL failed while the model was loading
+                self._pending_retry()
+                return
+            self._gl.set_scene(result)
+            self._stack.setCurrentWidget(self._gl)
+            self._show_missing(result.missing_textures)
+            return
         self._show_preview(result)
+
+    # ── GPU / fallback ───────────────────────────────────────────────────
+
+    def _use_gl(self) -> bool:
+        return self._gl is not None and ShapePreviewWidget.gl_enabled
+
+    def _show_label(self) -> None:
+        self._stack.setCurrentWidget(self._image)
+        if self._gl is not None:
+            self._gl.set_scene(None)
+
+    def _on_gl_failed(self, reason: str) -> None:
+        ShapePreviewWidget.gl_enabled = False
+        gl, self._gl = self._gl, None
+        if gl is not None:
+            self._stack.removeWidget(gl)
+            gl.deleteLater()
+        self._stack.setCurrentWidget(self._image)
+        if self._previewer is not None:
+            self._previewer._logger.warning(f"3D preview disabled, using static pictures: {reason}")
+        self._pending_retry()
+
+    def _pending_retry(self) -> None:
+        """Re-request the current selection through the static render path."""
+        if self._pending:
+            self._gen += 1
+            self._start_pending()
 
     def _set_info(self, info: dict[str, str]) -> None:
         for key in _INFO_ORDER:
@@ -186,10 +250,13 @@ class ShapePreviewWidget(QWidget):
         self._pixmap = array_to_pixmap(preview.image)
         self._image.setText("")
         self._fit_pixmap()
-        if preview.missing_textures:
+        self._show_missing(preview.missing_textures)
+
+    def _show_missing(self, missing: list[str]) -> None:
+        if missing:
             self._note.setText(
                 f"<span style='color:{theme.WARNING};font-size:11px;'>Missing texture: "
-                f"{', '.join(preview.missing_textures)}</span>")
+                f"{', '.join(missing)}</span>")
 
     def _fit_pixmap(self) -> None:
         if self._pixmap is None:
@@ -200,5 +267,5 @@ class ShapePreviewWidget(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         # keep the image area at the render's aspect ratio so nothing gets cropped
-        self._image.setFixedHeight(max(180, int(self._image.width() * HERO_H / HERO_W)))
+        self._stack.setFixedHeight(max(180, int(self._stack.width() * HERO_H / HERO_W)))
         self._fit_pixmap()

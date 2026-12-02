@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -10,8 +11,10 @@ from typing import Callable
 import numpy as np
 
 from core.shape_renderer import render_mesh
+from core.shape_scene import GpuScene, build_gpu_scene
 from models.shape import ShapeMesh, TextureImage
 from services.logger_service import LoggerService
+from services.mesh_cache import MeshCache
 from services.preview_cache import PreviewCache
 from services.shape_service import ShapeError, ShapeLocator, load_shape
 from services.texture_decoder import TextureError, load_texture
@@ -21,13 +24,14 @@ HERO_W, HERO_H = 800, 450
 HERO_YAW, HERO_PITCH = -35.0, 12.0
 MAX_TRIS = 150_000                    # LOD budget shared by every view of a shape
 TEXTURE_PX = 512
+GPU_TEXTURE_PX = 1024                 # sharper textures for the zoomable 3D view
 
 # Side view for the consist strip: fixed scale and baseline so every unit lines up.
 SIDE_PPM = 26.0                       # pixels per metre
 SIDE_Y_RANGE = (-0.45, 4.9)           # metres above rail
 
 _MEM_CACHE = 48
-_MESH_CACHE = 3                       # parsed meshes kept so hero/side/flip share one parse
+_MESH_CACHE = 16                      # parsed meshes (main + attached shapes) shared by hero/side/flip
 
 
 @dataclass
@@ -48,10 +52,13 @@ class ShapePreviewer:
     an in-memory LRU, a persistent on-disk PNG cache (survives restarts), and a
     texture cache; textures for one shape decode in parallel."""
 
-    def __init__(self, file_service, logger: LoggerService) -> None:
+    def __init__(self, file_service, logger: LoggerService, persist_meshes: bool = True) -> None:
         self._locator = ShapeLocator(file_service)
         self._logger = logger
         self._disk = PreviewCache()
+        # parsed meshes on disk make re-opening a heavy shape near-instant; the
+        # bulk image-cache builder turns this off so it doesn't fill the disk
+        self._mesh_disk = MeshCache() if persist_meshes else None
         self._lock = threading.Lock()
         self._mem: OrderedDict[tuple, ShapePreview] = OrderedDict()
         self._textures: dict[tuple[str, int], TextureImage | None] = {}
@@ -143,13 +150,19 @@ class ShapePreviewer:
         self._store("side", kind, name, folder, flip, shape_path, preview)
         return preview
 
+    def load_scene(self, kind: str, name: str, folder: str) -> GpuScene:
+        """Mesh + textures packed for the interactive OpenGL view (worker thread)."""
+        shape_path, mesh, textures, missing = self._prepare(kind, name, folder, GPU_TEXTURE_PX)
+        return build_gpu_scene(mesh, textures, shape_path.name, missing)
+
     def is_cached(self, kind: str, name: str, folder: str) -> bool:
         """True if both the hero and the (unflipped) side picture are already on disk.
         Never decodes an image, so a bulk build can skip finished stock cheaply."""
         shape_path = self._locator.find_shape(kind, name, folder)
         if shape_path is None:
             return False
-        return all(self._disk.exists(self._disk.key(shape_path, view, *self._view_params(view, False)))
+        extra = self._attachment_sig(kind, name, folder)
+        return all(self._disk.exists(self._disk.key(shape_path, view, *self._view_params(view, False), extra))
                    for view in ("hero", "side"))
 
     @property
@@ -162,6 +175,10 @@ class ShapePreviewer:
             self._textures.clear()
             self._info.clear()
             self._meshes.clear()
+
+    @property
+    def mesh_cache(self) -> MeshCache | None:
+        return self._mesh_disk
 
     # ── internals ────────────────────────────────────────────────────────
 
@@ -178,7 +195,8 @@ class ShapePreviewer:
         shape_path = self._locator.find_shape(kind, name, folder)
         if shape_path is None:
             return None
-        image = self._disk.load(self._disk.key(shape_path, view, *self._view_params(view, flip)))
+        image = self._disk.load(self._disk.key(shape_path, view, *self._view_params(view, flip),
+                                               self._attachment_sig(kind, name, folder)))
         if image is None:
             return None
         length = image.shape[1] / SIDE_PPM if view == "side" else 0.0
@@ -189,7 +207,8 @@ class ShapePreviewer:
     def _store(self, view: str, kind: str, name: str, folder: str, flip: bool,
                shape_path: Path, preview: ShapePreview) -> None:
         self._mem_put(self._key(view, kind, name, folder, flip), preview)
-        self._disk.save(self._disk.key(shape_path, view, *self._view_params(view, flip)), preview.image)
+        self._disk.save(self._disk.key(shape_path, view, *self._view_params(view, flip),
+                                       self._attachment_sig(kind, name, folder)), preview.image)
         if preview.missing_textures and view == "hero":
             self._logger.warning(f"Preview of {name}: missing texture(s) {', '.join(preview.missing_textures)}")
 
@@ -200,14 +219,34 @@ class ShapePreviewer:
             if mesh is not None:
                 self._meshes.move_to_end(key)
                 return mesh
-        mesh = load_shape(shape_path, MAX_TRIS)
+        disk_key = self._mesh_disk.key(shape_path, MAX_TRIS) if self._mesh_disk else None
+        mesh = self._mesh_disk.load(disk_key) if disk_key else None
+        if mesh is None:
+            t0 = time.perf_counter()
+            mesh = load_shape(shape_path, MAX_TRIS)
+            if disk_key and MeshCache.worth_saving(time.perf_counter() - t0):
+                self._mesh_disk.save(disk_key, mesh)
         with self._lock:
             self._meshes[key] = mesh
             while len(self._meshes) > _MESH_CACHE:
                 self._meshes.popitem(last=False)
         return mesh
 
-    def _prepare(self, kind: str, name: str, folder: str):
+    def _attachment_sig(self, kind: str, name: str, folder: str) -> str:
+        """Identifies the attached shapes (and their file versions) for cache keys."""
+        parts = []
+        for a in self._locator.find_attachments(kind, name, folder):
+            try:
+                st = a.path.stat()
+                stamp = f"{st.st_mtime_ns}:{st.st_size}"
+            except OSError:
+                stamp = "?"
+            parts.append(f"{str(a.path).casefold()}@{stamp}@{a.offset}@{a.flip}")
+        return ";".join(parts)
+
+    def _prepare(self, kind: str, name: str, folder: str, tex_px: int = TEXTURE_PX):
+        """Main shape plus every FreightAnimStatic attachment, merged into one
+        mesh. Each part's textures are resolved against its own folder."""
         shape_path = self._locator.find_shape(kind, name, folder)
         if shape_path is None:
             raise ShapeError(
@@ -217,15 +256,44 @@ class ShapePreviewer:
         mesh = self._mesh(shape_path)
         if mesh.triangle_count < 8:
             raise ShapeError("Placeholder shape (AI-only stock with no visible model)")
-        textures, missing = self._load_textures(shape_path, mesh, TEXTURE_PX)
+        textures, missing = self._load_textures(shape_path, mesh, tex_px)
+
+        parts = [mesh]
+        for att in self._locator.find_attachments(kind, name, folder):
+            try:
+                sub = self._mesh(att.path)
+            except Exception as exc:          # a broken add-on must not kill the preview
+                self._logger.warning(f"Preview of {name}: cannot load attached shape {att.path.name}: {exc}")
+                continue
+            if sub.triangle_count == 0:
+                continue
+            pos = sub.positions
+            if att.flip:                      # Open Rails Flip(): 180 deg about Y
+                pos = pos * np.array([-1.0, 1.0, -1.0], dtype=pos.dtype)
+            if any(att.offset):
+                pos = pos + np.array(att.offset, dtype=pos.dtype)
+            sub_tex, sub_missing = self._load_textures(att.path, sub, tex_px, shape_path.parent)
+            slot = np.where(sub.tex_slot >= 0, sub.tex_slot + len(textures), -1).astype(sub.tex_slot.dtype)
+            parts.append(ShapeMesh(pos, sub.uvs, slot, sub.alpha_test, list(sub.texture_files)))
+            textures = textures + sub_tex
+            missing = missing + [m for m in sub_missing if m not in missing]
+
+        if len(parts) > 1:
+            mesh = ShapeMesh(
+                positions=np.concatenate([p.positions for p in parts]),
+                uvs=np.concatenate([p.uvs for p in parts]),
+                tex_slot=np.concatenate([p.tex_slot for p in parts]),
+                alpha_test=np.concatenate([p.alpha_test for p in parts]),
+                texture_files=[f for p in parts for f in p.texture_files],
+            )
         return shape_path, mesh, textures, missing
 
-    def _load_textures(self, shape_path: Path, mesh: ShapeMesh,
-                       tex_px: int) -> tuple[list[TextureImage | None], list[str]]:
+    def _load_textures(self, shape_path: Path, mesh: ShapeMesh, tex_px: int,
+                       stock_dir: Path | None = None) -> tuple[list[TextureImage | None], list[str]]:
         missing: list[str] = []
         futures = []
         for image_name in mesh.texture_files:
-            tex_path = self._locator.find_texture(shape_path, image_name)
+            tex_path = self._locator.find_texture(shape_path, image_name, stock_dir)
             if tex_path is None:
                 futures.append((image_name, None))
             else:

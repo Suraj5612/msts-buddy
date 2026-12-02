@@ -16,7 +16,7 @@ from PySide6.QtGui import QImage
 
 from services.app_paths import app_root
 
-_VERSION = "v6"                       # bump when rendering output changes
+_VERSION = "v8"                       # bump when rendering output changes
 _MAX_BYTES = 3 * 1024 * 1024 * 1024        # a full TRAINSET is ~1 GB; trim only past this
 _TARGET_BYTES = int(2.4 * 1024 * 1024 * 1024)
 _EXT = ".webp"                              # keeps alpha at ~1/4 the size of PNG
