@@ -12,12 +12,14 @@ from PySide6.QtWidgets import (
 )
 
 from ui import theme
-from ui.auto_fix_dialog import AutoFixResultDialog
+from ui.auto_fix_dialog import AutoFixConfirmDialog, AutoFixResultDialog
 from ui.shape_preview_widget import ShapePreviewWidget
 from ui.widgets import (
     BusyOverlay, Card, InfoBar, ProgressPanel, ScreenFittedDialog, SectionTitle,
     StatCard, Worker,
 )
+from core.auto_fixer import AutoFixer
+from services.settings_service import SettingsService
 from core.activity_checker import CheckStatus, DependencyReport, StaticConsistDependency, TrainDependency
 
 
@@ -991,24 +993,49 @@ class MissingDependenciesPage(QWidget):
             return
         if self._fix_worker and self._fix_worker.isRunning():
             return
-        reply = QMessageBox.question(
-            self, "Auto Fix",
-            f"Look for matching stock in your trainset for {count} missing "
-            f"engine{'s' if count != 1 else ''} / wagons, and replace them in the consists "
-            "this activity uses?\n\n"
-            "Only certain matches are replaced. A backup is saved first.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if not AutoFixer.has_missing_lhb(self._report):
+            self._confirm_auto_fix(count, None)
             return
+        # Find out whose LHB coaches are installed before asking which to use.
+        fixer = self._auto_fixer
+        self._back_btn.setEnabled(False)
+        self._auto_fix_btn.setEnabled(False)
+        self._overlay.start("Checking which LHB coaches are in your trainset…")
+        self._fix_worker = Worker(lambda progress=None: fixer.available_lhb_makers())
+        self._fix_worker.succeeded.connect(lambda makers: self._on_lhb_scanned(count, makers))
+        self._fix_worker.error.connect(self._on_lhb_scan_error)
+        self._fix_worker.start()
+
+    def _on_lhb_scan_error(self, msg: str) -> None:
+        self._overlay.stop()
+        self._back_btn.setEnabled(True)
+        self._update_auto_fix_button()
+        self.status_message.emit(f"Could not scan TRAINSET: {msg}")
+        QMessageBox.warning(self, "Auto Fix", f"Could not scan your TRAINSET folder:\n\n{msg}")
+
+    def _on_lhb_scanned(self, count: int, makers) -> None:
+        self._overlay.stop()
+        self._back_btn.setEnabled(True)
+        self._update_auto_fix_button()
+        self._confirm_auto_fix(count, makers)
+
+    def _confirm_auto_fix(self, count: int, makers) -> None:
+        """Ask, then run Auto Fix. `makers` is None when no LHB coach is missing."""
+        settings = SettingsService.instance()
+        dialog = AutoFixConfirmDialog(
+            count, makers, settings.get("auto_fix_lhb_maker", ""), parent=self)
+        if dialog.exec() != AutoFixConfirmDialog.DialogCode.Accepted:
+            return
+        lhb_preference = dialog.lhb_preference
+        if lhb_preference:
+            settings.set("auto_fix_lhb_maker", lhb_preference)
 
         report = self._report
         fixer = self._auto_fixer
         self._back_btn.setEnabled(False)
         self._auto_fix_btn.setEnabled(False)
         self._overlay.start("Fixing consists, please wait…")
-        self._fix_worker = Worker(lambda progress=None: fixer.fix(report, progress))
+        self._fix_worker = Worker(lambda progress=None: fixer.fix(report, progress, lhb_preference))
         self._fix_worker.progress.connect(self._on_auto_fix_progress)
         self._fix_worker.succeeded.connect(self._on_auto_fix_done)
         self._fix_worker.error.connect(self._on_auto_fix_error)

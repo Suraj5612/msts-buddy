@@ -109,6 +109,9 @@ class PreviewCacheBuilder:
         cancel = cancel or threading.Event()
         items = self.list_work()
         summary = BuildSummary(total=len(items))
+        if cancel.is_set():                              # stopped while scanning
+            summary.cancelled = True
+            return summary
         if progress:
             progress(0, summary.total, "Starting…")
         window = self._workers * 3                       # items in flight at once
@@ -123,6 +126,18 @@ class PreviewCacheBuilder:
                         pending.add(pool.submit(_render_task, next(feed)))
                     except StopIteration:
                         exhausted = True
+                if cancel.is_set():
+                    # Drop everything still queued, give renders already running
+                    # a moment, then end the workers: a big shape can take many
+                    # seconds and the user asked to stop now. Cache files are
+                    # written atomically, so nothing half-written is left.
+                    for fut in pending:
+                        fut.cancel()
+                    pending = {fut for fut in pending if not fut.cancelled()}
+                    if pending:
+                        wait(pending, timeout=1.0)
+                        _terminate_workers(pool)
+                    break
                 if not pending:
                     break
                 finished, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
@@ -144,3 +159,17 @@ class PreviewCacheBuilder:
                 summary.cancelled = True
                 pool.shutdown(wait=True, cancel_futures=True)
         return summary
+
+
+def _terminate_workers(pool: ProcessPoolExecutor) -> None:
+    """End the pool's worker processes (ProcessPoolExecutor has no public way
+    to do this before Python 3.14's terminate_workers)."""
+    terminate = getattr(pool, "terminate_workers", None)
+    if terminate:
+        terminate()
+        return
+    for process in list((getattr(pool, "_processes", None) or {}).values()):
+        try:
+            process.terminate()
+        except Exception:
+            pass

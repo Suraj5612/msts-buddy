@@ -13,6 +13,7 @@ from core.support_desk import (
     CLOSED, MAX_SUBJECT, OPEN, RESOLVED, Conversation, Message, SupportError, Ticket,
     TicketList,
 )
+from services.settings_service import SettingsService
 from ui import theme
 from ui.widgets import BusyOverlay, Card, InfoBar, SectionTitle, Worker, make_table
 
@@ -109,11 +110,15 @@ class SupportPage(QWidget):
         self._banner.hide()
         root.addWidget(self._banner)
 
-        columns = QHBoxLayout()
+        body = QWidget()
+        columns = QHBoxLayout(body)
+        columns.setContentsMargins(0, 0, 0, 0)
         columns.setSpacing(16)
         columns.addWidget(self._build_list_card(), 2)
         columns.addWidget(self._build_detail_card(), 3)
-        root.addLayout(columns, 1)
+        root.addWidget(body, 1)
+        # Covers both cards while the ticket list loads from the server.
+        self._page_overlay = BusyOverlay(body)
 
         contact = QLabel(
             "Urgent? WhatsApp (DM only, please do not call): <b>8596050740</b>"
@@ -266,6 +271,13 @@ class SupportPage(QWidget):
     def _is_admin(self) -> bool:
         return bool(self._listing and self._listing.is_admin)
 
+    def _known_role(self) -> bool | None:
+        """Admin or not: from the server once tickets are listed, before that
+        from the last visit (None on the very first one)."""
+        if self._listing is not None:
+            return self._listing.is_admin
+        return SettingsService.instance().get("support_is_admin")
+
     def _view(self) -> int:
         return self._detail.currentIndex()      # 0 placeholder, 1 ticket, 2 new form
 
@@ -276,18 +288,25 @@ class SupportPage(QWidget):
         ticket = self._conversation.ticket if self._conversation and self._view() == 1 else None
         is_open = bool(ticket and ticket.status == OPEN)
 
-        self._role_lbl.setVisible(admin)
+        role = self._known_role()
+        self._role_lbl.setVisible(role is True)
         self._refresh_btn.setEnabled(ready)
         self._table.setEnabled(not self._busy)
 
-        # Users raise tickets; the admin answers them.
-        self._new_btn.setVisible(not admin)
+        # Users raise tickets; the admin answers them. Hidden until it is known
+        # which one this is, so the admin never sees it flash up.
+        self._new_btn.setVisible(role is False)
         blocking = listing.open_ticket if listing else None
         self._new_btn.setEnabled(ready and listing is not None and blocking is None
                                  and self._view() != 2)
-        self._new_btn.setToolTip(
-            f"Ticket {blocking.id} is still open. A new one can be raised once it is "
-            "resolved or closed." if blocking else "Raise a new support ticket")
+        if listing is None:
+            tip = "Loading your tickets…"
+        elif blocking:
+            tip = (f"Ticket {blocking.id} is still open. A new one can be raised once it "
+                   "is resolved or closed.")
+        else:
+            tip = "Raise a new support ticket"
+        self._new_btn.setToolTip(tip)
 
         for button in (self._resolve_btn, self._close_btn):
             button.setVisible(admin and is_open)
@@ -320,17 +339,18 @@ class SupportPage(QWidget):
         self._placeholder.setText(text)
         self._detail.setCurrentIndex(0)
 
-    def _run(self, work, on_done, busy_text: str, saving: bool = False) -> None:
-        """Run one server request in the background; only one at a time.
-        `saving` requests (send / submit / status change) also cover the
-        conversation with a loader until the server answers."""
+    def _run(self, work, on_done, busy_text: str, loader: str = "detail") -> None:
+        """Run one server request in the background; only one at a time, with
+        a loader until the server answers: over the conversation ("detail"),
+        or over both cards ("page", while the ticket list loads)."""
         if self._busy or not self._desk:
             return
         self._busy = True
-        self._count_lbl.setText(busy_text)
+        # The page loader already says it; the small header text would repeat it.
+        self._count_lbl.setText("" if loader == "page" else busy_text)
         self._update_controls()
-        if saving:
-            self._overlay.start(busy_text)
+        overlay = self._page_overlay if loader == "page" else self._overlay
+        overlay.start(busy_text)
 
         def guarded(progress=None):
             try:
@@ -340,7 +360,7 @@ class SupportPage(QWidget):
 
         def finished(outcome):
             self._busy = False
-            self._overlay.stop()
+            overlay.stop()
             ok, value = outcome
             if ok:
                 on_done(value)
@@ -363,10 +383,12 @@ class SupportPage(QWidget):
         if not self._desk:
             return
         self._banner.hide()
-        self._run(self._desk.list_tickets, self._on_listed, "Loading…")
+        self._run(self._desk.list_tickets, self._on_listed, "Loading your tickets…", loader="page")
 
     def _on_listed(self, listing: TicketList) -> None:
         self._listing = listing
+        # Remembered so the header shows the right buttons at once next time.
+        SettingsService.instance().set("support_is_admin", listing.is_admin)
         self._fill_list()
         self._update_controls()
         if self._view() == 2:
@@ -456,7 +478,7 @@ class SupportPage(QWidget):
 
     def _open_ticket(self, ticket_id: str) -> None:
         self._banner.hide()
-        self._run(lambda: self._desk.open(ticket_id), self._show_conversation, "Opening…")
+        self._run(lambda: self._desk.open(ticket_id), self._show_conversation, "Opening ticket…")
 
     def _show_conversation(self, conversation: Conversation) -> None:
         self._conversation = conversation
@@ -517,7 +539,7 @@ class SupportPage(QWidget):
         ticket_id, text = self._conversation.ticket.id, self._reply_box.toPlainText()
         self._banner.hide()
         self._run(lambda: self._desk.reply(ticket_id, text), self._on_replied,
-                  "Sending your reply…", saving=True)
+                  "Sending your reply…")
 
     def _on_replied(self, conversation: Conversation) -> None:
         self._reply_box.clear()
@@ -542,7 +564,7 @@ class SupportPage(QWidget):
             return
         self._banner.hide()
         self._run(lambda: self._desk.set_status(ticket_id, status), self._on_status_changed,
-                  f"Marking ticket {status.lower()}…", saving=True)
+                  f"Marking ticket {status.lower()}…")
 
     def _on_status_changed(self, conversation: Conversation) -> None:
         self._show_conversation(conversation)
@@ -570,7 +592,7 @@ class SupportPage(QWidget):
         subject, message = self._new_subject.text(), self._new_message.toPlainText()
         self._banner.hide()
         self._run(lambda: self._desk.create(subject, message), self._on_created,
-                  "Submitting your ticket…", saving=True)
+                  "Submitting your ticket…")
 
     def _on_created(self, conversation: Conversation) -> None:
         self._new_subject.clear()

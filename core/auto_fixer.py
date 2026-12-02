@@ -8,7 +8,7 @@ from services.logger_service import LoggerService
 from services.shape_service import ShapeLocator
 from core.activity_checker import DependencyReport
 from core.stock_fixer import StockEdit, StockFixer
-from core.stock_matcher import Candidate, StockMatcher
+from core.stock_matcher import Candidate, LhbMaker, StockMatcher, lhb_makers, signature
 
 ProgressCallback = Callable[[int, str], None]
 
@@ -49,7 +49,10 @@ class AutoFixer:
         self._log = logger
 
     def fix(self, report: DependencyReport,
-            progress: ProgressCallback | None = None) -> AutoFixResult:
+            progress: ProgressCallback | None = None,
+            lhb_preference: str = "") -> AutoFixResult:
+        """`lhb_preference` ('vg' / 'bgpro') picks whose LHB coaches replace
+        missing ones; see StockMatcher."""
         def _progress(pct: int, message: str) -> None:
             if progress:
                 progress(pct, message)
@@ -61,7 +64,8 @@ class AutoFixer:
 
         _progress(5, "Reading your trainset…")
         self._fs.invalidate_cache()       # include stock installed just now
-        matcher = StockMatcher(self._fs.list_all_engines(), self._fs.list_all_wagons())
+        matcher = StockMatcher(self._fs.list_all_engines(), self._fs.list_all_wagons(),
+                               lhb_preference)
         locator = ShapeLocator(self._fs)
 
         for index, item in enumerate(items):
@@ -124,6 +128,23 @@ class AutoFixer:
             if path not in item.files:
                 item.files.append(path)
         return sorted(items.values(), key=lambda i: (i.kind, i.name.casefold()))
+
+    def available_lhb_makers(self) -> list[LhbMaker]:
+        """Whose LHB coaches are installed (enough of them to fix a normal
+        rake), most coaches first. Scans TRAINSET afresh."""
+        self._fs.invalidate_cache()
+        return lhb_makers(self._fs.list_all_wagons())
+
+    @staticmethod
+    def has_missing_lhb(report: DependencyReport) -> bool:
+        """Whether any missing wagon is an LHB coach, so a maker choice matters."""
+        for missing in report.missing:
+            if missing["type"] != "missing_wagon":
+                continue
+            sig = signature("wagon", missing["stock_name"], missing["stock_folder"])
+            if sig and sig.category == "coach" and sig.key[0] == "LHB":
+                return True
+        return False
 
     def _first_usable(self, locator: ShapeLocator, kind: str,
                       candidates: list[Candidate]) -> Candidate | None:

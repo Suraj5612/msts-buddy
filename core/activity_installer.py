@@ -86,11 +86,11 @@ class ActivityInstaller:
                 progress(pct, msg)
             self._log.info(msg)
 
-        _progress(5, f"Opening archive: {path.name}")
+        _progress(5, f"Extracting archive: {path.name}")
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
             try:
-                self._extract(path, tmp)
+                self._extract(path, tmp, progress)   # not logged per file
             except Exception as e:
                 result.errors.append(f"Extraction failed: {e}")
                 result.message = str(e)
@@ -163,11 +163,24 @@ class ActivityInstaller:
         _progress(100, result.message)
         return result
 
-    def _extract(self, archive: Path, dest: Path) -> None:
+    def _extract(self, archive: Path, dest: Path,
+                 progress: ProgressCallback | None = None) -> None:
+        """Extract into `dest`. ZIP reports progress as it goes (5-20 %);
+        RAR and 7z are extracted in one go, so they report nothing meanwhile."""
         ext = archive.suffix.lower()
         if ext == ".zip":
             with zipfile.ZipFile(archive) as zf:
-                zf.extractall(dest)
+                members = zf.infolist()
+                total = sum(m.file_size for m in members) or 1
+                done = 0
+                for index, member in enumerate(members):
+                    zf.extract(member, dest)
+                    done += member.file_size
+                    last = index == len(members) - 1
+                    if progress and (index % 10 == 0 or last):
+                        name = Path(member.filename).name
+                        progress(5 + int(15 * done / total),
+                                 f"Extracting {index + 1} of {len(members)}: {name}")
         elif ext == ".rar":
             try:
                 with rarfile.RarFile(archive) as rf:

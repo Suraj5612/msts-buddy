@@ -175,6 +175,7 @@ class MainWindow(QMainWindow):
         consist_editor = ConsistEditor(self._fs, self._backup_svc, self._logger)
         consist_editor_page.set_file_service(self._fs)
         consist_editor_page.set_consist_editor(consist_editor)
+        consist_editor_page.set_stock_fixer(stock_fixer)
         shape_previewer = ShapePreviewer(self._fs, self._logger)
         consist_editor_page.set_shape_previewer(shape_previewer)
 

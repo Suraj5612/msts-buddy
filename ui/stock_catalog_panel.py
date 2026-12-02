@@ -1,14 +1,57 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QMimeData, QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from ui import theme
 from ui.stock_editor_widgets import stock_icon
 from ui.widgets import Worker
+
+
+# Drag-and-drop format for one stock item: "kind\nname\nfolder\nqty".
+STOCK_MIME = "application/x-msts-stock"
+
+
+def _stock_mime_parts(mime) -> list[str]:
+    if mime is None or not mime.hasFormat(STOCK_MIME):
+        return []
+    return bytes(mime.data(STOCK_MIME)).decode("utf-8").split("\n")
+
+
+def decode_stock_mime(mime) -> tuple[str, str, str] | None:
+    """(kind, name, folder) from a drag of a stock item, else None."""
+    parts = _stock_mime_parts(mime)
+    return tuple(parts[:3]) if len(parts) >= 3 else None
+
+
+def stock_mime_qty(mime) -> int:
+    """How many copies the drag adds ("Num to add" when it started)."""
+    parts = _stock_mime_parts(mime)
+    try:
+        return max(1, int(parts[3]))
+    except (IndexError, ValueError):
+        return 1
+
+
+class _StockList(QListWidget):
+    """The stock list; dragging an item carries it as STOCK_MIME so it can be
+    dropped on the consist list (to add it, or to replace a unit)."""
+
+    quantity = staticmethod(lambda: 1)    # replaced by StockCatalogPanel
+
+    def mimeData(self, items):  # noqa: N802 (Qt override)
+        mime = QMimeData()
+        if items:
+            kind, name, folder = items[0].data(Qt.ItemDataRole.UserRole)
+            text = f"{kind}\n{name}\n{folder}\n{self.quantity()}"
+            mime.setData(STOCK_MIME, QByteArray(text.encode("utf-8")))
+        return mime
+
+    def mimeTypes(self):  # noqa: N802 (Qt override)
+        return [STOCK_MIME]
 
 
 def section_label(text: str) -> QLabel:
@@ -24,10 +67,14 @@ class StockCatalogPanel(QWidget):
     The library is listed lazily on a worker thread (`ensure_loaded`) because a
     big TRAINSET takes a while to scan. Emits:
       selection_changed((kind, name, folder) | None)
-      add_requested(position, kind, name, folder, qty)   position: start|current|end"""
+      add_requested(position, kind, name, folder, qty)   position: start|current|end
+      replace_requested(scope, kind, name, folder)         scope: consist|all
+        (right-click menu; only offered once `enable_replace` is on and a
+        consist row is chosen with `set_replace_target`)"""
 
     selection_changed = Signal(object)
     add_requested = Signal(str, str, str, str, int)
+    replace_requested = Signal(str, str, str, str)
 
     def __init__(self, width: int = 340, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -39,6 +86,8 @@ class StockCatalogPanel(QWidget):
         self._items: list[tuple[QListWidgetItem, str, str]] = []   # (item, search text, kind)
         self._editable = False
         self._has_current = False
+        self._replace_enabled = False
+        self._replace_target = None        # StockEntry to be replaced, or None
 
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
@@ -83,12 +132,17 @@ class StockCatalogPanel(QWidget):
         self._cur_btn.clicked.connect(lambda: self._emit_add("current"))
         self._end_btn.clicked.connect(lambda: self._emit_add("end"))
 
-        self._list = QListWidget()
+        self._list = _StockList()
+        self._list.quantity = self._qty.value     # a drag adds "Num to add" copies
+        self._list.setDragEnabled(True)
+        self._list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self._list.setUniformItemSizes(True)
         self._list.setIconSize(QSize(16, 16))
         self._list.setStyleSheet("QListWidget::item { padding: 3px 4px; }")
         self._list.currentItemChanged.connect(self._on_current_changed)
         self._list.itemDoubleClicked.connect(lambda _i: self._emit_add("end"))
+        self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._list.customContextMenuRequested.connect(self._show_context_menu)
         col.addWidget(self._list, 1)
         self._update_buttons()
 
@@ -110,6 +164,14 @@ class StockCatalogPanel(QWidget):
         """Whether a row is selected in the consist (enables Add Cur)."""
         self._has_current = has_current
         self._update_buttons()
+
+    def enable_replace(self, enabled: bool) -> None:
+        """Offer the right-click "Replace all" actions (Edit Consists page)."""
+        self._replace_enabled = enabled
+
+    def set_replace_target(self, entry) -> None:
+        """The consist row that "Replace all" would replace (None = no row)."""
+        self._replace_target = entry
 
     def current_stock(self) -> tuple[str, str, str] | None:
         item = self._list.currentItem()
@@ -184,6 +246,36 @@ class StockCatalogPanel(QWidget):
             return
         kind, name, folder = stock
         self.add_requested.emit(position, kind, name, folder, self._qty.value())
+
+    def _show_context_menu(self, pos) -> None:
+        item = self._list.itemAt(pos)
+        if item is None or not self._replace_enabled:
+            return
+        self._list.setCurrentItem(item)
+        kind, name, folder = item.data(Qt.ItemDataRole.UserRole)
+        target = self._replace_target
+        menu = QMenu(self)
+        if target is None or not self._editable:
+            hint = menu.addAction("Select a unit in the consist to replace first")
+            hint.setEnabled(False)
+        else:
+            same = (target.name.casefold() == name.casefold()
+                    and target.folder.casefold() == folder.casefold())
+            this_one = menu.addAction(f"Replace all {target.name} in this consist")
+            every = menu.addAction(f"Replace all {target.name} in all consists")
+            this_one.triggered.connect(
+                lambda: self.replace_requested.emit("consist", kind, name, folder))
+            every.triggered.connect(
+                lambda: self.replace_requested.emit("all", kind, name, folder))
+            if same:
+                this_one.setEnabled(False)
+                every.setEnabled(False)
+            elif target.kind != kind:
+                # Other consist files are edited in place, so an engine can only
+                # replace an engine and a wagon a wagon there.
+                every.setEnabled(False)
+                every.setText(every.text() + f"  (needs a {target.kind.lower()})")
+        menu.exec(self._list.viewport().mapToGlobal(pos))
 
     def _update_buttons(self) -> None:
         ok = self._editable and self._list.currentItem() is not None

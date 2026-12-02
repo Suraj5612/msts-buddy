@@ -316,4 +316,36 @@ QCheckBox::indicator:checked {{
     background-color: {ACCENT};
     border-color: {ACCENT};
 }}
+QMenu {{
+    background: {SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    padding: 4px;
+}}
+QMenu::item {{
+    color: {TEXT};
+    padding: 7px 18px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background: {SELECTION};
+}}
+QMenu::item:disabled {{
+    color: {TEXT_MUTED};
+}}
+QRadioButton {{
+    spacing: 8px;
+}}
+QRadioButton::indicator {{
+    width: 14px;
+    height: 14px;
+    border: 2px solid {BORDER};
+    border-radius: 9px;
+    background: {SURFACE};
+}}
+QRadioButton::indicator:checked {{
+    border-color: {ACCENT};
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+                                stop:0 {ACCENT}, stop:0.55 {ACCENT}, stop:0.6 {SURFACE});
+}}
 """
