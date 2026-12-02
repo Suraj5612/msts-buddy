@@ -28,12 +28,16 @@ class NavButton(QPushButton):
         self.setFixedHeight(44)
         self.setFlat(True)
         self._apply_style(False)
+        # `toggled` also fires when the exclusive button group unchecks the
+        # previous button — that happens in C++ and bypasses any Python
+        # setChecked override, which left old items highlighted.
+        self.toggled.connect(self._apply_style)
 
     def _apply_style(self, active: bool) -> None:
         if active:
             self.setStyleSheet(f"""
                 QPushButton {{
-                    background-color: {theme.SIDEBAR_ACTIVE}22;
+                    background-color: #22{theme.SIDEBAR_ACTIVE.lstrip('#')};
                     color: {theme.ACCENT_HOVER};
                     border: none;
                     border-left: 3px solid {theme.ACCENT_HOVER};
@@ -62,10 +66,6 @@ class NavButton(QPushButton):
                 }}
             """)
 
-    def setChecked(self, checked: bool) -> None:
-        super().setChecked(checked)
-        self._apply_style(checked)
-
 
 class Sidebar(QFrame):
     page_requested = Signal(str)
@@ -82,7 +82,13 @@ class Sidebar(QFrame):
         # App header
         header = QWidget()
         header.setFixedHeight(70)
-        header.setStyleSheet(f"background-color: {theme.SIDEBAR_BG}; border-bottom: 1px solid {theme.BORDER};")
+        header.setObjectName("sidebarHeader")
+        # A plain QWidget ignores stylesheet backgrounds/borders without this.
+        header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        header.setStyleSheet(
+            f"QWidget#sidebarHeader {{ border-bottom: 1px solid {theme.BORDER}; }}"
+            f"QWidget {{ background-color: {theme.SIDEBAR_BG}; }}"
+        )
         h_lay = QVBoxLayout(header)
         h_lay.setContentsMargins(20, 0, 20, 0)
         title_lbl = QLabel("MSTS Manager")

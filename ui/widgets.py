@@ -1,10 +1,12 @@
 from __future__ import annotations
 """Reusable widgets shared across pages."""
-from PySide6.QtCore import Qt, Signal, QThread, QTimer, QEvent, QSortFilterProxyModel
+from PySide6.QtCore import Qt, Signal, QThread, QTimer, QEvent, QMargins, QSortFilterProxyModel
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QCompleter, QFrame, QHBoxLayout,
-    QLabel, QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QComboBox, QCompleter, QDialog, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QProgressBar, QPushButton, QStyle, QTableWidget, QTextEdit,
+    QVBoxLayout, QWidget,
 )
+from pathlib import Path
 from typing import Callable
 from ui import theme
 
@@ -76,28 +78,54 @@ class Separator(QFrame):
 
 
 class StatCard(QFrame):
-    def __init__(self, label: str, value: str = "0", parent: QWidget | None = None) -> None:
+    def __init__(self, label: str, value: str = "0", icon: str = "",
+                 accent: str = theme.ACCENT_HOVER, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("statCard")
+        # Selectors are scoped by object name: a bare `QFrame` rule would also
+        # match the child QLabels (QLabel subclasses QFrame) and box each one.
         self.setStyleSheet(f"""
-            QFrame {{
+            QFrame#statCard {{
                 background-color: {theme.SURFACE};
                 border: 1px solid {theme.BORDER};
                 border-radius: 10px;
-                padding: 4px;
             }}
+            QLabel {{ background: transparent; border: none; }}
         """)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(6)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(14)
+
+        self._chip: QLabel | None = None
+        if icon:
+            self._chip = QLabel()
+            self._chip.setFixedSize(46, 46)
+            self._chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.set_icon(icon, accent)
+            lay.addWidget(self._chip)
+
+        text = QVBoxLayout()
+        text.setSpacing(0)
         self._value_label = QLabel(value)
-        self._value_label.setStyleSheet(f"font-size: 32px; font-weight: 700; color: {theme.TEXT};")
+        self._value_label.setStyleSheet(f"font-size: 28px; font-weight: 700; color: {theme.TEXT};")
         self._desc_label = QLabel(label)
         self._desc_label.setStyleSheet(f"font-size: 12px; color: {theme.TEXT_MUTED};")
-        lay.addWidget(self._value_label)
-        lay.addWidget(self._desc_label)
+        text.addWidget(self._value_label)
+        text.addWidget(self._desc_label)
+        lay.addLayout(text, 1)
 
     def set_value(self, value: str) -> None:
         self._value_label.setText(value)
+
+    def set_icon(self, icon: str, accent: str) -> None:
+        if self._chip is None:
+            return
+        self._chip.setText(icon)
+        # 8-digit hex is #AARRGGBB in Qt: "22" is the alpha of the tint.
+        self._chip.setStyleSheet(
+            f"font-size: 20px; color: {accent}; border-radius: 10px; "
+            f"background-color: #22{accent.lstrip('#')};"
+        )
 
 
 class ProgressPanel(QWidget):
@@ -152,31 +180,214 @@ class LogPanel(QTextEdit):
         sb.setValue(sb.maximum())
 
 
-class InfoBar(QWidget):
+class InfoBar(QFrame):
     """Inline notification banner."""
+    _COLORS = {
+        "info": (theme.ACCENT_HOVER, "#0d2340"),
+        "success": (theme.SUCCESS, "#0d2b0d"),
+        "warning": (theme.WARNING, "#2b1f00"),
+        "error": (theme.ERROR, "#2b0d0d"),
+    }
+
     def __init__(self, message: str, level: str = "info", parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        colors = {
-            "info": (theme.ACCENT, "#0d2340"),
-            "success": (theme.SUCCESS, "#0d2b0d"),
-            "warning": (theme.WARNING, "#2b1f00"),
-            "error": (theme.ERROR, "#2b0d0d"),
-        }
-        fg, bg = colors.get(level, colors["info"])
+        self.setObjectName("infoBar")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        self._label = QLabel()
+        self._label.setWordWrap(True)
+        lay.addWidget(self._label)
+        self.set_message(message, level)
+
+    def set_message(self, message: str, level: str = "info") -> None:
+        fg, bg = self._COLORS.get(level, self._COLORS["info"])
         self.setStyleSheet(f"""
-            QWidget {{
+            QFrame#infoBar {{
                 background-color: {bg};
                 border: 1px solid {fg};
                 border-radius: 6px;
-                padding: 2px;
             }}
+            QLabel {{ color: {fg}; border: none; background: transparent; }}
         """)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lbl = QLabel(message)
-        lbl.setStyleSheet(f"color: {fg}; border: none; background: transparent;")
-        lbl.setWordWrap(True)
-        lay.addWidget(lbl)
+        self._label.setText(message)
+
+
+class Card(QFrame):
+    """Rounded panel with a heading. Add content to `body`; optional
+    right-aligned header controls go in `header`."""
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setStyleSheet(f"""
+            QFrame#card {{
+                background-color: {theme.SURFACE};
+                border: 1px solid {theme.BORDER};
+                border-radius: 10px;
+            }}
+            QLabel, QCheckBox, ProgressPanel {{ background: transparent; }}
+        """)
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(16, 14, 16, 14)
+        self.body.setSpacing(10)
+
+        self.header = QHBoxLayout()
+        heading = QLabel(title)
+        heading.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self.header.addWidget(heading)
+        self.header.addStretch()
+        self.body.addLayout(self.header)
+
+
+def make_table(headers: list[str]) -> QTableWidget:
+    """Read-only, row-selecting table with left-aligned headers; columns share
+    the width equally until the caller sets its own resize modes."""
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.verticalHeader().setVisible(False)
+    table.verticalHeader().setDefaultSectionSize(34)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    header = table.horizontalHeader()
+    header.setHighlightSections(False)
+    header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    return table
+
+
+def set_danger_enabled(button: QPushButton, enabled: bool) -> None:
+    """Enable a destructive button, giving it the red style only while it can
+    be clicked (the red style looks clickable even when disabled)."""
+    button.setEnabled(enabled)
+    name = "danger" if enabled else ""
+    if button.objectName() != name:
+        button.setObjectName(name)
+        button.style().unpolish(button)
+        button.style().polish(button)
+
+
+class ActivityPicker(Card):
+    """Card for choosing a route and one of its activities.
+
+    With `auto_select` the first activity is chosen as soon as a route is;
+    without it the user has to pick one (used where the choice is destructive).
+    `changed` fires once whenever the effective selection may have changed."""
+
+    changed = Signal()
+
+    def __init__(self, title: str, auto_select: bool = True,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(title, parent)
+        self._fs = None
+        self._auto_select = auto_select
+        self._paths: dict[str, Path] = {}
+
+        self._refresh_btn = QPushButton("⟳  Refresh")
+        self._refresh_btn.setToolTip("Reload routes and activities from disk")
+        self._refresh_btn.clicked.connect(self._reload_from_disk)
+        self.header.addWidget(self._refresh_btn)
+
+        self._route_cb = QComboBox()
+        self._route_cb.setPlaceholderText("Select route…")
+        self._activity_cb = QComboBox()
+        self._activity_cb.setPlaceholderText("Select activity…")
+        for caption, combo in (("Route", self._route_cb), ("Activity", self._activity_cb)):
+            label = QLabel(caption)
+            label.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px;")
+            combo.setMinimumHeight(34)
+            # Long activity names must not widen the column they sit in.
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.body.addWidget(label)
+            self.body.addWidget(combo)
+        self._route_cb.currentIndexChanged.connect(self._on_route_changed)
+        self._activity_cb.currentIndexChanged.connect(lambda _i: self.changed.emit())
+
+    def set_file_service(self, fs) -> None:
+        self._fs = fs
+        self.reload()
+
+    def route(self) -> str:
+        return self._route_cb.currentText() if self._route_cb.currentIndex() >= 0 else ""
+
+    def activity(self) -> str:
+        return self._activity_cb.currentText() if self._activity_cb.currentIndex() >= 0 else ""
+
+    def activity_path(self) -> Path | None:
+        return self._paths.get(self.activity())
+
+    def clear_activity(self) -> None:
+        self._activity_cb.setCurrentIndex(-1)
+
+    def set_busy(self, busy: bool) -> None:
+        for widget in (self._route_cb, self._activity_cb, self._refresh_btn):
+            widget.setEnabled(not busy)
+
+    def reload(self) -> None:
+        """Re-list routes and activities, keeping the selection where possible."""
+        route, activity = self.route(), self.activity()
+        self._route_cb.blockSignals(True)
+        self._route_cb.clear()
+        if self._fs:
+            for r in self._fs.get_routes():
+                self._route_cb.addItem(r.name)
+        index = self._route_cb.findText(route) if route else -1
+        if index < 0 and self._route_cb.count():
+            index = 0
+        self._route_cb.setCurrentIndex(index)
+        self._route_cb.blockSignals(False)
+        self._fill_activities(activity if self.route() == route else "")
+
+    def _reload_from_disk(self) -> None:
+        if self._fs:
+            self._fs.invalidate_cache()
+        self.reload()
+
+    def _on_route_changed(self, _index: int) -> None:
+        self._fill_activities("")
+
+    def _fill_activities(self, keep: str) -> None:
+        self._activity_cb.blockSignals(True)
+        self._activity_cb.clear()
+        self._paths.clear()
+        if self._fs and self.route():
+            for act in self._fs.list_activity_files(self.route()):
+                self._activity_cb.addItem(act.stem)
+                self._paths[act.stem] = act
+        index = self._activity_cb.findText(keep) if keep else -1
+        if index < 0 and self._auto_select and self._activity_cb.count():
+            index = 0
+        self._activity_cb.setCurrentIndex(index)
+        self._activity_cb.setPlaceholderText(
+            "Select activity…" if self._paths else "No activities in this route")
+        self._activity_cb.blockSignals(False)
+        self.changed.emit()
+
+
+class ScreenFittedDialog(QDialog):
+    """Dialog that opens horizontally centred on its owner's screen and uses
+    the full available height (above the taskbar), so its bottom buttons can
+    never end up off-screen. Set `preferred_width` to choose the width."""
+
+    preferred_width = 640
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)   # QDialog positions itself here; override after
+        if event.spontaneous():    # e.g. restored from minimized — leave it alone
+            return
+        parent = self.parentWidget()
+        area = (parent.window() if parent else self).screen().availableGeometry()
+        handle = self.windowHandle()
+        frame = handle.frameMargins() if handle else QMargins()
+        # setGeometry() places the content area, so leave room for the frame.
+        top = frame.top() or self.style().pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight)
+        width = min(self.preferred_width, area.width() - frame.left() - frame.right())
+        height = area.height() - top - frame.bottom()
+        self.setGeometry(area.x() + (area.width() - width) // 2, area.y() + top, width, height)
 
 
 class Worker(QThread):
@@ -209,6 +420,10 @@ class Worker(QThread):
     error = Signal(str)
 
     _active: set["Worker"] = set()
+
+    @classmethod
+    def any_running(cls) -> bool:
+        return any(worker.isRunning() for worker in list(cls._active))
 
     def __init__(self, func: Callable, *args, **kwargs) -> None:
         super().__init__()
@@ -247,6 +462,9 @@ class BusyOverlay(QWidget):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        # A plain QWidget ignores a stylesheet background without this flag,
+        # which left the dimmed backdrop invisible.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet("background-color: rgba(8, 9, 12, 150);")
 
         outer = QVBoxLayout(self)
@@ -273,6 +491,7 @@ class BusyOverlay(QWidget):
         bar.setRange(0, 0)  # indeterminate
         bar.setTextVisible(False)
         bar.setFixedHeight(8)
+        self._bar = bar
 
         card_lay.addWidget(self._label)
         card_lay.addWidget(bar)
@@ -287,7 +506,14 @@ class BusyOverlay(QWidget):
             self.setGeometry(self.parent().rect())
         return super().eventFilter(obj, event)
 
+    def set_progress(self, percent: int, message: str) -> None:
+        """Switch the bar from "busy" to a real percentage and update the text."""
+        self._bar.setRange(0, 100)
+        self._bar.setValue(percent)
+        self._label.setText(message)
+
     def start(self, message: str = "Please wait…") -> None:
+        self._bar.setRange(0, 0)
         self._label.setText(message)
         self.setGeometry(self.parent().rect())
         self.raise_()

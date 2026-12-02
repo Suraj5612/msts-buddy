@@ -11,6 +11,8 @@ ACCENT_HOVER = "#388bfd"
 SUCCESS = "#3fb950"
 WARNING = "#d29922"
 ERROR = "#f85149"
+PURPLE = "#a371f7"
+SELECTION = "#1c3a5e"
 SIDEBAR_BG = "#010409"
 SIDEBAR_TEXT = "#cdd9e5"
 SIDEBAR_ACTIVE = "#1f6feb"
@@ -91,6 +93,11 @@ QPushButton#primary:hover {{
     background-color: {ACCENT_HOVER};
     border-color: {ACCENT_HOVER};
 }}
+QPushButton#primary:disabled {{
+    background-color: {SURFACE2};
+    border-color: {BORDER};
+    color: {TEXT_MUTED};
+}}
 QPushButton#danger {{
     background-color: {ERROR};
     border-color: {ERROR};
@@ -126,17 +133,6 @@ QComboBox {{
 }}
 QComboBox:hover {{ border-color: {TEXT_MUTED}; }}
 QComboBox:focus {{ border-color: {ACCENT}; }}
-QComboBox::drop-down {{
-    border: none;
-    width: 24px;
-}}
-QComboBox::down-arrow {{
-    image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid {TEXT_MUTED};
-    margin-right: 6px;
-}}
 QComboBox QAbstractItemView {{
     background-color: {SURFACE2};
     color: {TEXT};
@@ -223,6 +219,9 @@ QStatusBar {{
     padding: 0 8px;
 }}
 QStatusBar::item {{ border: none; }}
+QStatusBar QLabel {{ background: transparent; }}
+
+QFrame#sidebar QLabel {{ background: transparent; }}
 
 /* ── Label ────────────────────────────────────────────────── */
 QLabel#title {{

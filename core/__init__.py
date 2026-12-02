@@ -5,6 +5,7 @@ from .consist_replacer import ConsistReplacer, BrokenActivity
 from .activity_deleter import ActivityDeleter
 from .stock_fixer import StockFixer, FixResult
 from .consist_editor import ConsistEditor, ConsistEditResult
+from .shape_previewer import ShapePreviewer, ShapePreview
 
 __all__ = [
     "ActivityInstaller", "InstallResult",
@@ -14,4 +15,5 @@ __all__ = [
     "ActivityDeleter",
     "StockFixer", "FixResult",
     "ConsistEditor", "ConsistEditResult",
+    "ShapePreviewer", "ShapePreview",
 ]

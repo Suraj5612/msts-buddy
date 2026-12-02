@@ -17,7 +17,12 @@ from core.activity_packager import ActivityPackager
 from core.consist_replacer import ConsistReplacer
 from core.activity_deleter import ActivityDeleter
 from core.stock_fixer import StockFixer
+from core.auto_fixer import AutoFixer
+from core.support_desk import SupportDesk
+from services.license_service import LicenseService
 from core.consist_editor import ConsistEditor
+from core.shape_previewer import ShapePreviewer
+from core.preview_cache_builder import PreviewCacheBuilder
 
 from ui.sidebar import Sidebar
 from ui.dashboard_page import DashboardPage
@@ -49,9 +54,8 @@ class MainWindow(QMainWindow):
         self._wire_services()
         self._refresh_all()
 
-        # Listen for new log entries — forward to status bar and check page log panel
+        # Listen for new log entries — warnings and errors show in the status bar
         self._logger.signals.new_entry.connect(self._on_log_entry)
-        self._logger.signals.new_entry.connect(self._forward_log_to_pages)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -100,12 +104,17 @@ class MainWindow(QMainWindow):
         # Connect dashboard refresh button
         dashboard: DashboardPage = self._pages["dashboard"]  # type: ignore
         dashboard.refresh_requested.connect(self._refresh_all)
+        dashboard.navigate_requested.connect(self._navigate)
 
         # Connect settings signals
         settings_page: SettingsPage = self._pages["settings"]  # type: ignore
         settings_page.set_settings_service(self._settings)
         settings_page.settings_saved.connect(self._on_settings_saved)
         settings_page.status_message.connect(self._show_status)
+
+        # Support tickets need only the activation, not a configured MSTS folder
+        support_page: SupportPage = self._pages["support"]  # type: ignore
+        support_page.set_support_desk(SupportDesk(LicenseService.instance()))
 
         # Wire status signals for all pages that have them
         for pid, page in self._pages.items():
@@ -160,15 +169,22 @@ class MainWindow(QMainWindow):
         missing_page.set_stock_fixer(stock_fixer)
         missing_page.set_replacer(replacer)
         missing_page.set_checker(checker)
+        missing_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
 
         consist_editor_page: ConsistEditorPage = self._pages["consist_editor"]  # type: ignore
         consist_editor = ConsistEditor(self._fs, self._backup_svc, self._logger)
         consist_editor_page.set_file_service(self._fs)
         consist_editor_page.set_consist_editor(consist_editor)
+        shape_previewer = ShapePreviewer(self._fs, self._logger)
+        consist_editor_page.set_shape_previewer(shape_previewer)
 
         new_consist_page: NewConsistPage = self._pages["new_consist"]  # type: ignore
         new_consist_page.set_file_service(self._fs)
         new_consist_page.set_consist_editor(consist_editor)
+        new_consist_page.set_shape_previewer(shape_previewer)
+        missing_page.set_shape_previewer(shape_previewer)
+        settings_page: SettingsPage = self._pages["settings"]  # type: ignore
+        settings_page.set_cache_builder(PreviewCacheBuilder(self._fs, self._logger), shape_previewer.disk_cache)
 
         package_page: PackagePage = self._pages["package"]  # type: ignore
         packager = ActivityPackager(self._fs, self._logger)
@@ -219,8 +235,3 @@ class MainWindow(QMainWindow):
     def _on_log_entry(self, level: str, message: str) -> None:
         if level in ("WARNING", "ERROR"):
             self._show_status(f"[{level}] {message}")
-
-    def _forward_log_to_pages(self, level: str, message: str) -> None:
-        check_page = self._pages.get("check")
-        if check_page and hasattr(check_page, "append_log"):
-            check_page.append_log(level, message)

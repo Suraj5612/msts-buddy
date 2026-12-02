@@ -2,54 +2,97 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QVBoxLayout, QWidget,
+    QCheckBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ui import theme
 from ui.widgets import BusyOverlay, SectionTitle, Separator, Worker
-from ui.stock_editor_widgets import AddStockDialog, stock_icon, stock_row_text
-from core.activity_checker import CheckStatus, DependencyReport
-from core.consist_editor import ConsistEditor, ConsistUsage
+from ui.shape_preview_widget import ShapePreviewWidget
+from ui.consist_strip import ConsistStrip
+from ui.consist_content_panel import ConsistContentPanel
+from ui.stock_catalog_panel import StockCatalogPanel, section_label
+from core.activity_checker import DependencyReport
+from core.consist_editor import ConsistEditor, ConsistHealth, ConsistUsage
 from models.consist import OrderedConsist, StockEntry
 
 
-_MARK = {
-    CheckStatus.PASSED: "✓",
-    CheckStatus.FAILED: "✗",
-}
+_COL_CONSISTS = 270
+COL_CONTENT = 320
+COL_CATALOG = 340
+
+_ROW_HEIGHT = 62
+_TOOLTIP_LIMIT = 12
 
 
-def _make_consist_row_widget(usage: ConsistUsage) -> QWidget:
-    con = usage.consist
-    w = QWidget()
-    lay = QVBoxLayout(w)
-    lay.setContentsMargins(8, 6, 8, 6)
-    lay.setSpacing(2)
+def _limited_lines(lines: list[str]) -> str:
+    shown = lines[:_TOOLTIP_LIMIT]
+    if len(lines) > len(shown):
+        shown.append(f"… and {len(lines) - len(shown)} more")
+    return "\n".join(f"  • {line}" for line in shown)
 
-    mark = _MARK[CheckStatus.PASSED] if con.found else _MARK[CheckStatus.FAILED]
-    color = theme.TEXT if con.found else theme.ERROR
-    name_lbl = QLabel(f"<span style='color:{color};font-weight:600;'>{mark}  {con.name}</span>")
-    name_lbl.setTextFormat(Qt.TextFormat.RichText)
 
-    used_lbl = QLabel(
-        f"<span style='color:{theme.TEXT_MUTED};font-size:11px;'>Used by: {', '.join(usage.used_by)}</span>"
-    )
-    used_lbl.setTextFormat(Qt.TextFormat.RichText)
-    used_lbl.setWordWrap(True)
+class _ConsistRow(QWidget):
+    """One entry in the consist list: name, OK / broken status, and users."""
 
-    lay.addWidget(name_lbl)
-    lay.addWidget(used_lbl)
-    return w
+    def __init__(self, usage: ConsistUsage, health: ConsistHealth) -> None:
+        super().__init__()
+        self._usage = usage
+        # Transparent so the list's selection highlight shows through.
+        self.setStyleSheet("QWidget { background: transparent; }")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(0)
+
+        self._name = QLabel()
+        self._status = QLabel()
+        self._used = QLabel()
+        for label in (self._name, self._status, self._used):
+            # Long text is elided rather than widening the column.
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            lay.addWidget(label)
+        self._used.setStyleSheet(f"color:{theme.TEXT_MUTED}; font-size:11px;")
+        self.set_health(health)
+
+    def set_health(self, health: ConsistHealth) -> None:
+        name = self._usage.consist.name
+        used_by = ", ".join(self._usage.used_by)
+        mark, color = ("✗", theme.ERROR) if health.broken else ("✓", theme.SUCCESS)
+
+        self._name.setStyleSheet(
+            f"color:{theme.ERROR if health.broken else theme.TEXT}; font-weight:600;")
+        self._status.setStyleSheet(f"color:{color}; font-size:11px; font-weight:600;")
+        self._set_elided(self._name, f"{mark}  {name}")
+        self._set_elided(self._status,
+                         f"BROKEN — {health.problem}" if health.broken else "OK")
+        self._set_elided(self._used, f"Used by: {used_by}")
+
+        tip = [name, f"Broken — {health.problem}" if health.broken else "No problems found"]
+        if health.missing:
+            tip.append(_limited_lines(
+                [f"{e.kind}: {e.name}  ({e.folder})" for e in health.missing]))
+        tip.append("Used by:")
+        tip.append(_limited_lines(self._usage.used_by))
+        self.setToolTip("\n".join(tip))
+
+    @staticmethod
+    def _set_elided(label: QLabel, text: str) -> None:
+        label.ensurePolished()   # apply the stylesheet font before measuring
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setText(label.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideRight, _COL_CONSISTS - 36))
 
 
 # ── Consist Editor page ────────────────────────────────────────────────────────
 
 class ConsistEditorPage(QWidget):
-    """TSRE-style editor for the consists used by one specific activity.
+    """TSRE-style consist editor for the consists used by one specific activity.
+
+    Left to right: the activity's consists · the selected consist's content ·
+    the full stock library (type filter, search, Add Beg / Add Cur / Add End) ·
+    a large preview of whichever stock is selected. The whole consist is drawn
+    side-on along the bottom.
 
     Reached only via the Check Activity page's "Edit Consists" button and
     always scoped to that activity's DependencyReport — never a global
@@ -63,26 +106,34 @@ class ConsistEditorPage(QWidget):
         self._file_service = None
         self._editor: ConsistEditor | None = None
         self._usages: list[ConsistUsage] = []
+        self._health: list[ConsistHealth] = []   # parallel to _usages
         self._current: OrderedConsist | None = None
         self._previous_row: int | None = None
         self._dirty = False
         self._worker: Worker | None = None
+        self._previewer = None
         self._build_ui()
         self._overlay = BusyOverlay(self)
         self._refresh_button_states()
 
     def set_file_service(self, fs) -> None:
         self._file_service = fs
+        self._catalog.set_file_service(fs)
 
     def set_consist_editor(self, editor: ConsistEditor) -> None:
         self._editor = editor
+
+    def set_shape_previewer(self, previewer) -> None:
+        self._previewer = previewer
+        self._preview.set_previewer(previewer)
+        self._strip.set_previewer(previewer)
 
     # ── UI ───────────────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 28, 32, 28)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 20, 24, 14)
+        root.setSpacing(10)
 
         header_row = QHBoxLayout()
         header_row.addWidget(SectionTitle("Edit Consists", "Consists used by the last-checked activity"))
@@ -95,66 +146,70 @@ class ConsistEditorPage(QWidget):
         root.addWidget(Separator())
 
         body = QHBoxLayout()
-        body.setSpacing(18)
+        body.setSpacing(14)
 
-        # ── Left pane: consists used by this activity ──────────────────
-        left = QVBoxLayout()
-        left_lbl = QLabel("CONSISTS")
-        left_lbl.setObjectName("section")
-        left.addWidget(left_lbl)
+        # Column 1: consists used by this activity
+        col1 = QVBoxLayout()
+        col1.addWidget(section_label("CONSISTS"))
+        self._summary_lbl = QLabel("")
+        col1.addWidget(self._summary_lbl)
+        self._broken_only = QCheckBox("Show broken only")
+        self._broken_only.toggled.connect(self._on_broken_only_toggled)
+        col1.addWidget(self._broken_only)
         self._consist_list = QListWidget()
-        self._consist_list.setMinimumWidth(320)
-        self._consist_list.setMaximumWidth(360)
+        self._consist_list.setFixedWidth(_COL_CONSISTS)
+        self._consist_list.setStyleSheet(
+            f"QListWidget::item {{ padding: 0; border-bottom: 1px solid {theme.BORDER}; }}"
+            f"QListWidget::item:selected {{ background: {theme.SELECTION}; }}"
+        )
         self._consist_list.currentRowChanged.connect(self._on_consist_selected)
-        left.addWidget(self._consist_list, 1)
-        body.addLayout(left)
+        col1.addWidget(self._consist_list, 1)
+        body.addLayout(col1)
 
-        # ── Right pane: selected consist's stock ────────────────────────
-        right = QVBoxLayout()
-        self._right_header = QLabel("Select a consist on the left")
-        self._right_header.setObjectName("section")
-        right.addWidget(self._right_header)
+        # Column 2: content of the selected consist
+        self._content = ConsistContentPanel(COL_CONTENT)
+        self._content.set_exists_fn(self._stock_exists)
+        self._content.edited.connect(self._mark_dirty)
+        self._content.current_entry_changed.connect(self._on_content_selected)
+        body.addWidget(self._content)
 
-        self._stock_list = QListWidget()
-        self._stock_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._stock_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self._stock_list.setIconSize(QSize(18, 18))
-        self._stock_list.setStyleSheet("QListWidget::item { padding: 5px 4px; min-height: 22px; }")
-        self._stock_list.model().rowsMoved.connect(self._on_reordered)
-        self._stock_list.currentRowChanged.connect(self._update_toolbar_state)
-        right.addWidget(self._stock_list, 1)
+        # Column 3: all stock + search + add buttons
+        self._catalog = StockCatalogPanel(COL_CATALOG)
+        self._catalog.add_requested.connect(self._on_add_requested)
+        self._catalog.selection_changed.connect(self._on_catalog_selected)
+        body.addWidget(self._catalog)
 
-        toolbar = QHBoxLayout()
-        self._add_engine_btn = QPushButton("Add Engine…")
-        self._add_engine_btn.setIcon(stock_icon("Engine"))
-        self._add_wagon_btn  = QPushButton("Add Wagon…")
-        self._add_wagon_btn.setIcon(stock_icon("Wagon"))
-        self._remove_btn     = QPushButton("Remove Selected")
-        self._flip_btn       = QPushButton("Toggle Flip")
-        self._save_btn       = QPushButton("Save Changes")
-        self._save_btn.setObjectName("primary")
-
-        self._add_engine_btn.clicked.connect(lambda: self._add_stock("Engine"))
-        self._add_wagon_btn.clicked.connect(lambda: self._add_stock("Wagon"))
-        self._remove_btn.clicked.connect(self._remove_selected)
-        self._flip_btn.clicked.connect(self._toggle_flip)
-        self._save_btn.clicked.connect(self._save)
-
-        toolbar.addWidget(self._add_engine_btn)
-        toolbar.addWidget(self._add_wagon_btn)
-        toolbar.addWidget(self._remove_btn)
-        toolbar.addWidget(self._flip_btn)
-        toolbar.addStretch()
-        toolbar.addWidget(self._save_btn)
-        right.addLayout(toolbar)
-
-        self._status_lbl = QLabel("")
-        self._status_lbl.setWordWrap(True)
-        self._status_lbl.setTextFormat(Qt.TextFormat.RichText)
-        right.addWidget(self._status_lbl)
-
-        body.addLayout(right, 1)
+        # Column 4: large preview of the selected stock
+        col4 = QVBoxLayout()
+        col4.addWidget(section_label("PREVIEW"))
+        self._preview = ShapePreviewWidget()
+        self._preview.setMinimumWidth(380)
+        col4.addWidget(self._preview)
+        col4.addStretch()
+        body.addLayout(col4, 1)
         root.addLayout(body, 1)
+
+        # File row + save
+        file_row = QHBoxLayout()
+        file_lbl = QLabel("File Name:")
+        file_lbl.setStyleSheet(f"color:{theme.TEXT_MUTED};")
+        file_row.addWidget(file_lbl)
+        self._file_lbl = QLabel("—")
+        file_row.addWidget(self._file_lbl)
+        file_row.addSpacing(18)
+        self._status_lbl = QLabel("")
+        self._status_lbl.setTextFormat(Qt.TextFormat.RichText)
+        file_row.addWidget(self._status_lbl, 1)
+        self._save_btn = QPushButton("Save Changes")
+        self._save_btn.setObjectName("primary")
+        self._save_btn.clicked.connect(self._save)
+        file_row.addWidget(self._save_btn)
+        root.addLayout(file_row)
+
+        # Bottom: the whole consist, side-on and to scale
+        self._strip = ConsistStrip()
+        self._strip.bind_list(self._content.list_widget)
+        root.addWidget(self._strip)
 
     # ── Entry point ──────────────────────────────────────────────────────
 
@@ -163,28 +218,36 @@ class ConsistEditorPage(QWidget):
         self._current = None
         self._previous_row = None
         self._consist_list.clear()
-        self._stock_list.clear()
-        self._right_header.setText("Select a consist on the left")
+        self._content.clear()
+        self._content.set_title("Select a consist on the left")
+        self._file_lbl.setText("—")
         self._status_lbl.setText("")
 
         self._usages = self._editor.list_consists_for_report(report) if self._editor else []
+        self._health = [self._editor.check_health(u.consist) for u in self._usages]
+
+        self._broken_only.blockSignals(True)
+        self._broken_only.setChecked(False)
+        self._broken_only.blockSignals(False)
 
         self._consist_list.blockSignals(True)
-        for usage in self._usages:
+        for usage, health in zip(self._usages, self._health):
             item = QListWidgetItem()
-            item.setSizeHint(QSize(0, 54))
+            item.setSizeHint(QSize(0, _ROW_HEIGHT))
             self._consist_list.addItem(item)
-            self._consist_list.setItemWidget(item, _make_consist_row_widget(usage))
+            self._consist_list.setItemWidget(item, _ConsistRow(usage, health))
         self._consist_list.blockSignals(False)
+        self._update_summary()
 
+        self._catalog.ensure_loaded()
         if self._usages:
             self._consist_list.setCurrentRow(0)
         else:
-            self._right_header.setText("This activity has no consists to edit")
+            self._content.set_title("This activity has no consists to edit")
 
         self._refresh_button_states()
 
-    # ── Left pane selection ──────────────────────────────────────────────
+    # ── Consist selection ────────────────────────────────────────────────
 
     def _on_consist_selected(self, row: int) -> None:
         if row < 0 or row >= len(self._usages):
@@ -197,122 +260,113 @@ class ConsistEditorPage(QWidget):
 
         self._previous_row = row
         self._dirty = False
-        self._stock_list.clear()
+        self._content.clear()
         self._status_lbl.setText("")
 
-        usage = self._usages[row]
-        con = usage.consist
-        if not con.found or not con.con_path or not self._editor:
-            self._right_header.setText(f"{con.name}  —  consist file not found, cannot edit")
+        con = self._usages[row].consist
+        con_path = self._health[row].con_path
+        if not con_path or not con_path.exists() or not self._editor:
+            self._content.set_title(f"{con.name} — file not found")
+            self._file_lbl.setText("—")
             self._current = None
             self._refresh_button_states()
+            self._apply_filter()
             return
 
-        self._current = self._editor.load(con.con_path)
+        self._current = self._editor.load(con_path)
+        self._set_health(row, self._editor.health_of(self._current))
         if self._current.parse_error:
-            self._right_header.setText(f"{con.name}  —  {self._current.parse_error}")
+            self._content.set_title(f"{con.name} — {self._current.parse_error}")
+            self._file_lbl.setText(self._current.file_path.name)
             self._refresh_button_states()
             return
 
-        self._right_header.setText(f"{self._current.name}  —  {self._current.file_path.name}")
-        self._populate_stock_list(self._current.entries)
+        self._content.set_title("CONSIST CONTENT")
+        self._file_lbl.setText(self._current.file_path.name)
+        self._content.set_entries(self._current.entries)
         self._refresh_button_states()
-
-    def _populate_stock_list(self, entries: list[StockEntry]) -> None:
-        self._stock_list.clear()
-        for e in entries:
-            found = self._stock_exists(e)
-            item = QListWidgetItem(stock_icon(e.kind), stock_row_text(e, found))
-            item.setData(Qt.ItemDataRole.UserRole, e)
-            if not found:
-                item.setForeground(QColor(theme.ERROR))
-            self._stock_list.addItem(item)
+        self._content.select_first()
 
     def _stock_exists(self, entry: StockEntry) -> bool:
-        if not self._file_service:
-            return True
-        if entry.kind == "Engine":
-            return self._file_service.engine_exists(entry.name, entry.folder)
-        return self._file_service.wagon_exists(entry.name, entry.folder)
+        return self._editor.stock_exists(entry) if self._editor else True
 
-    # ── Toolbar / editing state ──────────────────────────────────────────
+    # ── Broken / OK status ───────────────────────────────────────────────
+
+    def _set_health(self, row: int, health: ConsistHealth) -> None:
+        self._health[row] = health
+        widget = self._consist_list.itemWidget(self._consist_list.item(row))
+        if isinstance(widget, _ConsistRow):
+            widget.set_health(health)
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        total = len(self._health)
+        broken = sum(h.broken for h in self._health)
+        if not total:
+            text, color = "", theme.TEXT_MUTED
+        elif broken:
+            text, color = f"✗  {broken} of {total} broken", theme.ERROR
+        else:
+            text, color = f"✓  All {total} OK", theme.SUCCESS
+        self._summary_lbl.setText(text)
+        self._summary_lbl.setStyleSheet(f"color:{color}; font-size:12px; font-weight:600;")
+        # Stays usable while ticked, so it can always be un-ticked.
+        self._broken_only.setEnabled(broken > 0 or self._broken_only.isChecked())
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        only_broken = self._broken_only.isChecked()
+        current = self._consist_list.currentRow()
+        for row in range(min(self._consist_list.count(), len(self._health))):
+            # The open consist stays visible even once it has been fixed.
+            hidden = only_broken and not self._health[row].broken and row != current
+            self._consist_list.setRowHidden(row, hidden)
+
+    def _on_broken_only_toggled(self, checked: bool) -> None:
+        current = self._consist_list.currentRow()
+        if checked and not (0 <= current < len(self._health) and self._health[current].broken):
+            first = next((i for i, h in enumerate(self._health) if h.broken), None)
+            if first is not None:
+                self._consist_list.setCurrentRow(first)
+        self._update_summary()
+
+    # ── Selection → preview / add ────────────────────────────────────────
+
+    def _on_content_selected(self, entry: StockEntry | None) -> None:
+        self._catalog.set_has_current(entry is not None)
+        if entry is None:
+            self._preview.clear()
+        else:
+            self._preview.show_stock(entry.kind, entry.name, entry.folder)
+
+    def _on_catalog_selected(self, stock) -> None:
+        if stock is not None:
+            self._preview.show_stock(*stock)
+        else:
+            self._on_content_selected(self._content.current_entry())
+
+    def _on_add_requested(self, position: str, kind: str, name: str, folder: str, qty: int) -> None:
+        if self._current is None:
+            return
+        self._content.insert_stock(position, kind, name, folder, qty)
+
+    # ── Editing state ────────────────────────────────────────────────────
 
     def _refresh_button_states(self) -> None:
         can_edit = self._current is not None and not self._current.parse_error
-        self._add_engine_btn.setEnabled(can_edit)
-        self._add_wagon_btn.setEnabled(can_edit)
         self._save_btn.setEnabled(can_edit)
-        self._stock_list.setEnabled(can_edit)
-        self._update_toolbar_state()
-
-    def _update_toolbar_state(self, *_args) -> None:
-        can_edit = self._current is not None and not self._current.parse_error
-        has_selection = can_edit and self._stock_list.currentRow() >= 0
-        self._remove_btn.setEnabled(has_selection)
-        item = self._stock_list.currentItem() if has_selection else None
-        is_wagon = bool(item) and item.data(Qt.ItemDataRole.UserRole).kind == "Wagon"
-        self._flip_btn.setEnabled(has_selection and is_wagon)
+        self._content.set_editable(can_edit)
+        self._catalog.set_editable(can_edit)
 
     def _mark_dirty(self) -> None:
         self._dirty = True
-
-    def _on_reordered(self, *_args) -> None:
-        self._mark_dirty()
-
-    # ── Editing actions ──────────────────────────────────────────────────
-
-    def _add_stock(self, kind: str) -> None:
-        if not self._file_service or self._current is None:
-            return
-        current_row = self._stock_list.currentRow()
-        dlg = AddStockDialog(kind, self._file_service, has_current=current_row >= 0, parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        selected = dlg.selected_stock()
-        if not selected:
-            return
-        name, folder, qty, position = selected
-        insert_at = {
-            "start": 0,
-            "end": self._stock_list.count(),
-            "current": current_row + 1,
-        }[position]
-        for i in range(qty):
-            entry = StockEntry(kind=kind, name=name, folder=folder, uid=None, flip=False)
-            item = QListWidgetItem(stock_icon(entry.kind), stock_row_text(entry))
-            item.setData(Qt.ItemDataRole.UserRole, entry)
-            self._stock_list.insertItem(insert_at + i, item)
-        self._mark_dirty()
-
-    def _remove_selected(self) -> None:
-        row = self._stock_list.currentRow()
-        if row < 0:
-            return
-        self._stock_list.takeItem(row)
-        self._mark_dirty()
-        self._update_toolbar_state()
-
-    def _toggle_flip(self) -> None:
-        item = self._stock_list.currentItem()
-        if not item:
-            return
-        entry: StockEntry = item.data(Qt.ItemDataRole.UserRole)
-        if entry.kind != "Wagon":
-            return
-        entry.flip = not entry.flip
-        item.setData(Qt.ItemDataRole.UserRole, entry)
-        item.setText(stock_row_text(entry, self._stock_exists(entry)))
-        self._mark_dirty()
 
     # ── Save ──────────────────────────────────────────────────────────────
 
     def _save(self) -> None:
         if not self._current or not self._editor:
             return
-        entries = [
-            self._stock_list.item(i).data(Qt.ItemDataRole.UserRole)
-            for i in range(self._stock_list.count())
-        ]
+        entries = self._content.entries()
         if not entries:
             self._status_lbl.setText(
                 f"<span style='color:{theme.WARNING};'>A consist must have at least one item</span>"
@@ -332,9 +386,12 @@ class ConsistEditorPage(QWidget):
         self._status_lbl.setText(f"<span style='color:{color};'>{result.message}</span>")
         if result.success and result.updated is not None:
             self._current = result.updated
-            self._populate_stock_list(self._current.entries)
+            self._content.set_entries(self._current.entries)
             self._dirty = False
             self._refresh_button_states()
+            row = self._consist_list.currentRow()
+            if self._editor and 0 <= row < len(self._health):
+                self._set_health(row, self._editor.health_of(self._current))
             self.status_message.emit(result.message)
 
     def _on_save_error(self, msg: str) -> None:
@@ -345,9 +402,9 @@ class ConsistEditorPage(QWidget):
         self._back_btn.setEnabled(not busy)
         self._consist_list.setEnabled(not busy)
         if busy:
-            for w in (self._add_engine_btn, self._add_wagon_btn, self._remove_btn,
-                      self._flip_btn, self._save_btn, self._stock_list):
-                w.setEnabled(False)
+            self._save_btn.setEnabled(False)
+            self._content.set_editable(False)
+            self._catalog.set_editable(False)
             self._overlay.start(message)
         else:
             self._overlay.stop()

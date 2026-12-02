@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from services.file_service import FileService, _read_msts_file_with_encoding
+from services.file_service import FileService, _read_msts_file_for_edit, _write_msts_file
 from services.backup_service import BackupService
 from services.logger_service import LoggerService
 
@@ -136,7 +136,7 @@ class ConsistReplacer:
         total = len(files_to_backup)
         for idx, srv_path in enumerate(files_to_backup):
             pct = 20 + int(75 * idx / max(total, 1))
-            text, encoding = _read_msts_file_with_encoding(srv_path)
+            text, encoding = _read_msts_file_for_edit(srv_path)
             if not text:
                 result.errors.append(f"{srv_path.name}: could not decode file")
                 continue
@@ -150,7 +150,7 @@ class ConsistReplacer:
 
             if modified != text:
                 try:
-                    srv_path.write_text(modified, encoding=encoding)
+                    _write_msts_file(srv_path, modified, encoding)
                     result.replaced_in.append(srv_path.name)
                     _p(pct, f"Updated: {srv_path.name}")
                 except OSError as e:
@@ -183,14 +183,14 @@ class ConsistReplacer:
         pattern = _train_config_pattern(old_name)
         repl = _quoted_if_needed(new_name)
         for srv_path in srv_paths:
-            text, encoding = _read_msts_file_with_encoding(srv_path)
+            text, encoding = _read_msts_file_for_edit(srv_path)
             if not text:
                 result.errors.append(f"{srv_path.name}: could not decode file")
                 continue
             modified = pattern.sub(lambda m: f'{m.group(1)}{repl}{m.group(2)}', text)
             if modified != text:
                 try:
-                    srv_path.write_text(modified, encoding=encoding)
+                    _write_msts_file(srv_path, modified, encoding)
                     result.replaced_in.append(srv_path.name)
                     self._log.info(f"Consist_Replace: {old_name} -> {new_name} in {srv_path.name}")
                 except OSError as e:

@@ -9,12 +9,12 @@ from PySide6.QtWidgets import (
 
 from ui import theme
 from ui.widgets import COMBO_SEARCH_ROLE, make_combo_searchable
+from ui.shape_preview_widget import ShapePreviewWidget
 from models.consist import StockEntry
 
-# No renderable preview images exist for stock in a typical MSTS install
-# (folders hold .s shapes + .ace textures, not photos/thumbnails, and true
-# 3D shape rendering is out of scope) — so engine/wagon rows are told apart
-# with a colored swatch icon instead of an actual model preview.
+# Rows in lists/combos are far too small for a model preview, so engine/wagon
+# rows are told apart with a colored swatch icon; the actual textured 3D
+# preview lives in ShapePreviewWidget, shown beside the selection.
 _KIND_COLOR = {"Engine": theme.ACCENT, "Wagon": theme.WARNING}
 _KIND_GLYPH = {"Engine": "⚙", "Wagon": "▭"}
 _icon_cache: dict[str, QIcon] = {}
@@ -59,14 +59,14 @@ class AddStockDialog(QDialog):
     currently selected in the stock list — instead of always appending to
     the bottom and requiring a manual drag."""
 
-    def __init__(self, kind: str, file_service, has_current: bool, parent=None) -> None:
+    def __init__(self, kind: str, file_service, has_current: bool, parent=None, previewer=None) -> None:
         super().__init__(parent)
         self._kind = kind  # "Engine" or "Wagon"
         self._result: tuple[str, str, int, str] | None = None
 
         self.setWindowTitle(f"Add {kind}")
         self.setWindowIcon(stock_icon(kind))
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(780)
         self.setModal(True)
 
         layout = QVBoxLayout(self)
@@ -90,6 +90,11 @@ class AddStockDialog(QDialog):
         self._combo.clearEditText()
         make_combo_searchable(self._combo, search_role=COMBO_SEARCH_ROLE)
         layout.addWidget(self._combo)
+
+        self._preview = ShapePreviewWidget()
+        self._preview.set_previewer(previewer)
+        layout.addWidget(self._preview)
+        self._combo.currentIndexChanged.connect(self._on_combo_changed)
 
         qty_row = QHBoxLayout()
         qty_row.addWidget(QLabel("Quantity:"))
@@ -133,6 +138,13 @@ class AddStockDialog(QDialog):
             self._start_btn.setEnabled(False)
             self._current_btn.setEnabled(False)
             self._end_btn.setEnabled(False)
+
+    def _on_combo_changed(self, idx: int) -> None:
+        data = self._combo.itemData(idx) if idx >= 0 else None
+        if data:
+            self._preview.show_stock(self._kind, data[0], data[1])
+        else:
+            self._preview.clear()
 
     def _on_add(self, position: str) -> None:
         idx = self._combo.currentIndex()

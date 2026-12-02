@@ -1,3 +1,4 @@
+import multiprocessing
 import sys
 from pathlib import Path
 
@@ -10,8 +11,9 @@ from PySide6.QtCore import Qt
 
 from ui.main_window import MainWindow
 from ui.splash_screen import SplashScreen
-from ui.license_dialog import LicenseDialog
+from ui.license_dialog import LicenseDialog, RevocationCheck
 from ui.theme import STYLESHEET
+from services.license_service import LicenseService
 
 
 def main() -> None:
@@ -22,32 +24,44 @@ def main() -> None:
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
 
+    from services.settings_service import SettingsService
+
+    # Show the splash first, then do the real startup work behind it so the
+    # progress bar reflects actual steps.
+    splash = SplashScreen(version=app.applicationVersion())
+    splash.start()
+
+    splash.set_progress(15, "Loading settings…")
+    configured = SettingsService.instance().is_configured()
+
+    splash.set_progress(35, "Building workspace…")
     window = MainWindow()
 
-    def _show_main_window() -> None:
-        from services.settings_service import SettingsService
+    # Paid tool — a license key activated for this PC is required (see
+    # services/license_service.py). A stored activation is verified
+    # locally, so the app opens without internet; only a PC with no valid
+    # activation is asked for email and key.
+    splash.set_progress(85, "Checking license…")
+    activation = LicenseService.instance().load_activation()
 
-        # Paid tool — a valid, location-bound license key is required on
-        # every launch. A saved key is re-checked against the license
-        # server (see ui/license_dialog.py, services/license_service.py);
-        # an explicit rejection (revoked, or now used from a different
-        # location) clears it and re-prompts, so a settings.json copied to
-        # another machine doesn't silently grant access.
-        saved_key = SettingsService.instance().get_license_key()
-        if LicenseDialog(saved_key=saved_key).exec() != QDialog.DialogCode.Accepted:
+    def _show_main_window() -> None:
+        if activation is None and LicenseDialog().exec() != QDialog.DialogCode.Accepted:
             sys.exit(0)
 
-        window.show()
+        window.showMaximized()
+        if activation is not None:
+            # Catches revoked keys when internet is available.
+            RevocationCheck(window, activation)
         # Navigate to settings on first run
-        if not SettingsService.instance().is_configured():
+        if not configured:
             window._navigate("settings")  # noqa: SLF001
 
-    splash = SplashScreen()
     splash.finished.connect(_show_main_window)
-    splash.start()
+    splash.finish()
 
     sys.exit(app.exec())
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()   # worker processes of the preview-cache build
     main()
