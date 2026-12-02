@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui import theme
-from ui.widgets import Card, InfoBar, LogPanel, ProgressPanel, SectionTitle, Worker
+from ui.widgets import BusyOverlay, Card, InfoBar, LogPanel, ProgressPanel, SectionTitle, Worker
 
 ARCHIVE_SUFFIXES = (".zip", ".rar", ".7z")
 AUTO_DETECT_LABEL = "Auto-detect from .act file"
@@ -153,6 +153,7 @@ class InstallPage(QWidget):
         self._archive_path: str = ""
         self._busy = False
         self._build_ui()
+        self._overlay = BusyOverlay(self)
         self._show_idle_results()
         self._update_controls()
 
@@ -382,6 +383,8 @@ class InstallPage(QWidget):
                 progress=progress,
             )
 
+        name = Path(archive).name
+        self._overlay.start(f"Installing {name}…\nExtracting archive — large ones take a while")
         self._worker = Worker(do_install)
         self._worker.progress.connect(self._on_progress)
         self._worker.succeeded.connect(self._on_done)
@@ -391,9 +394,14 @@ class InstallPage(QWidget):
     def _on_progress(self, pct: int, message: str) -> None:
         self._progress.update(pct, message)
         self._log.append_entry("INFO", message)
+        # RAR / 7z report nothing while extracting: keep the moving bar until
+        # real progress arrives.
+        if pct > 5:
+            self._overlay.set_progress(pct, f"Installing… {pct}%\n{message}")
 
     def _on_done(self, result) -> None:
         self._busy = False
+        self._overlay.stop()
         self._update_controls()
 
         rows = [("installed", Path(f).name, self._relative_folder(f), f)
@@ -423,6 +431,7 @@ class InstallPage(QWidget):
 
     def _on_error(self, msg: str) -> None:
         self._busy = False
+        self._overlay.stop()
         self._update_controls()
         self._show_idle_results("Nothing was reported as installed.\nOpen the log for details.")
         self._show_banner(f"Installation failed: {msg}", "error")

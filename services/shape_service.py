@@ -346,6 +346,7 @@ class ShapeLocator:
 
     def __init__(self, file_service) -> None:
         self._fs = file_service
+        self._lengths: dict[tuple[str, str, str], float | None] = {}
 
     def stock_dir(self, folder: str) -> Path:
         return self._fs.trainset_dir / folder
@@ -439,6 +440,40 @@ class ShapeLocator:
         if m:
             info["Mass"] = m.group(1).replace(" ", "")
         return info
+
+    def stock_length(self, kind: str, name: str, folder: str) -> float | None:
+        """Length in metres from the stock's `Size ( w h l )`, or None if the
+        file or the value is missing. Cached per stock item."""
+        key = (kind, name.casefold(), folder.casefold())
+        if key not in self._lengths:
+            self._lengths[key] = self._read_length(kind, name, folder)
+        return self._lengths[key]
+
+    def _read_length(self, kind: str, name: str, folder: str) -> float | None:
+        ext = ".eng" if kind == "Engine" else ".wag"
+        stock = self._fs._find_existing_file(self.stock_dir(folder), name + ext)
+        if stock is None:
+            return None
+        try:
+            text = self._stock_text(stock)
+        except Exception:
+            return None
+        m = re.search(r"\bSize\s*\(([^)]*)\)", text, re.IGNORECASE)
+        if not m:
+            return None
+        values = m.group(1).split()
+        if len(values) < 3:
+            return None
+        unit_m = re.fullmatch(r"([\d.]+)\s*([a-zA-Z]*)", values[2])
+        if not unit_m:
+            return None
+        to_metres = {"": 1.0, "m": 1.0, "cm": 0.01, "mm": 0.001,
+                     "ft": 0.3048, "in": 0.0254, "inch": 0.0254}
+        factor = to_metres.get(unit_m.group(2).lower())
+        try:
+            return float(unit_m.group(1)) * factor if factor else None
+        except ValueError:
+            return None
 
     def find_shape(self, kind: str, name: str, folder: str) -> Path | None:
         directory = self.stock_dir(folder)

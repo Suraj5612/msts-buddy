@@ -112,7 +112,7 @@ class SettingsPage(QWidget):
         self._cache_stop_btn = QPushButton("Stop")
         self._cache_clear_btn = QPushButton("Clear Cache")
         self._cache_build_btn.clicked.connect(self._start_cache_build)
-        self._cache_stop_btn.clicked.connect(self._cache_cancel.set)
+        self._cache_stop_btn.clicked.connect(self._stop_cache_build)
         self._cache_clear_btn.clicked.connect(self._clear_cache)
         cache_btns.addWidget(self._cache_build_btn)
         cache_btns.addWidget(self._cache_stop_btn)
@@ -144,7 +144,9 @@ class SettingsPage(QWidget):
         ready = self._cache_builder is not None
         building = self._building()
         self._cache_build_btn.setEnabled(ready and not building)
-        self._cache_stop_btn.setEnabled(building)
+        stopping = building and self._cache_cancel.is_set()
+        self._cache_stop_btn.setEnabled(building and not stopping)
+        self._cache_stop_btn.setText("Stopping…" if stopping else "Stop")
         self._cache_clear_btn.setEnabled(ready and not building)
 
     def _refresh_cache_stats(self) -> None:
@@ -192,8 +194,21 @@ class SettingsPage(QWidget):
         self._cache_status_lbl.setText("Scanning TRAINSET…")
         self._cache_worker.start()
 
+    def _stop_cache_build(self) -> None:
+        """One click is enough: stopping waits only for previews already being
+        drawn, so say so and stop accepting more clicks."""
+        if not self._building() or self._cache_cancel.is_set():
+            return
+        self._cache_cancel.set()
+        self._cache_stop_btn.setEnabled(False)
+        self._cache_stop_btn.setText("Stopping…")
+        self._cache_status_lbl.setText(
+            "Stopping… finishing the previews already in progress (a few seconds).")
+
     def _on_cache_progress(self, value: int, text: str) -> None:
         self._cache_bar.setValue(value)
+        if self._cache_cancel.is_set():
+            return                       # keep the "Stopping…" message
         self._cache_status_lbl.setText(text)
         if value % 20 == 0:
             self._refresh_cache_stats()

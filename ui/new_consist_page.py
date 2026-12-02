@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui import theme
+from services.shape_service import ShapeLocator
 from ui.widgets import BusyOverlay, SectionTitle, Separator, Worker
 from ui.shape_preview_widget import ShapePreviewWidget
 from ui.consist_strip import ConsistStrip
@@ -40,6 +41,10 @@ class NewConsistPage(QWidget):
     def set_file_service(self, fs) -> None:
         self._file_service = fs
         self._catalog.set_file_service(fs)
+        locator = ShapeLocator(fs) if fs else None
+        self._content.set_length_fn(
+            (lambda e: locator.stock_length(e.kind, e.name, e.folder)) if locator
+            else (lambda _e: None))
         if self.isVisible():
             self._catalog.ensure_loaded()
 
@@ -80,6 +85,7 @@ class NewConsistPage(QWidget):
         self._content.edited.connect(self._mark_dirty)
         self._content.current_entry_changed.connect(self._on_content_selected)
         self._content.set_editable(True)
+        self._content.set_drop_mode("insert")     # drag stock in to add it
         body.addWidget(self._content)
 
         # Column 2: all stock + search + add buttons
