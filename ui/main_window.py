@@ -178,12 +178,14 @@ class MainWindow(QMainWindow):
         consist_editor_page.set_file_service(self._fs)
         consist_editor_page.set_consist_editor(consist_editor)
         consist_editor_page.set_stock_fixer(stock_fixer)
+        consist_editor_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
         shape_previewer = ShapePreviewer(self._fs, self._logger)
         consist_editor_page.set_shape_previewer(shape_previewer)
 
         all_consists_page: ConsistEditorPage = self._pages["all_consists"]  # type: ignore
         all_consists_page.set_file_service(self._fs)
         all_consists_page.set_stock_fixer(stock_fixer)
+        all_consists_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
         all_consists_page.set_shape_previewer(shape_previewer)
         all_consists_page.set_consist_editor(consist_editor)   # last: may start loading
 

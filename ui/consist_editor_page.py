@@ -1,9 +1,10 @@
 from __future__ import annotations
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal
+from PySide6.QtCore import QRect, Qt, QSize, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QApplication, QCheckBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
     QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
@@ -16,6 +17,8 @@ from ui.consist_strip import ConsistStrip
 from ui.consist_content_panel import ConsistContentPanel
 from ui.stock_catalog_panel import StockCatalogPanel, section_label
 from core.activity_checker import DependencyReport
+from core.auto_fixer import AutoFixer
+from ui.auto_fix_dialog import AutoFixConfirmDialog, AutoFixResultDialog
 from core.consist_editor import ConsistEditor, ConsistHealth, ConsistUsage
 from models.consist import OrderedConsist, StockEntry
 
@@ -41,67 +44,76 @@ def _limited_lines(lines: list[str]) -> str:
     return "\n".join(f"  • {line}" for line in shown)
 
 
-class _ConsistRow(QWidget):
-    """One entry in the consist list: name, OK / broken status, and users."""
+_ROW_ROLE = Qt.ItemDataRole.UserRole + 1      # (name line, status line, used line, broken)
 
-    def __init__(self, usage: ConsistUsage, health: ConsistHealth) -> None:
-        super().__init__()
-        self._usage = usage
-        # Transparent so the list's selection highlight shows through.
-        self.setStyleSheet("QWidget { background: transparent; }")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 4, 8, 4)
-        lay.setSpacing(0)
 
-        self._name = QLabel()
-        self._status = QLabel()
-        self._used = QLabel()
-        self._texts: dict[QLabel, str] = {}
-        for label in (self._name, self._status, self._used):
-            # Long text is elided rather than widening the column.
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            lay.addWidget(label)
-        self._used.setStyleSheet(f"color:{theme.TEXT_MUTED}; font-size:11px;")
-        self.set_health(health)
+def _row_data(usage: ConsistUsage, health: ConsistHealth) -> tuple[tuple, str]:
+    """The three text lines of a consist row, and its tooltip."""
+    name = usage.consist.name
+    used_by = ", ".join(usage.used_by)
+    mark = "✗" if health.broken else "✓"
+    lines = (f"{mark}  {name}",
+             f"BROKEN — {health.problem}" if health.broken else "OK",
+             # The All Consists page lists files, not an activity's trains.
+             f"Used by: {used_by}" if used_by else f"File: {usage.consist.filename}",
+             health.broken)
+    tip = [name, f"Broken — {health.problem}" if health.broken else "No problems found"]
+    if health.missing:
+        tip.append(_limited_lines([f"{e.kind}: {e.name}  ({e.folder})" for e in health.missing]))
+    if usage.used_by:
+        tip.append("Used by:")
+        tip.append(_limited_lines(usage.used_by))
+    else:
+        tip.append(f"File: {usage.consist.filename}")
+    return lines, "\n".join(tip)
 
-    def set_health(self, health: ConsistHealth) -> None:
-        name = self._usage.consist.name
-        used_by = ", ".join(self._usage.used_by)
-        mark, color = ("✗", theme.ERROR) if health.broken else ("✓", theme.SUCCESS)
 
-        self._name.setStyleSheet(
-            f"color:{theme.ERROR if health.broken else theme.TEXT}; font-weight:600;")
-        self._status.setStyleSheet(f"color:{color}; font-size:11px; font-weight:600;")
-        self._set_elided(self._name, f"{mark}  {name}")
-        self._set_elided(self._status,
-                         f"BROKEN — {health.problem}" if health.broken else "OK")
-        # The All Consists page lists files, not an activity's trains.
-        self._set_elided(self._used, f"Used by: {used_by}" if used_by
-                         else f"File: {self._usage.consist.filename}")
+class _ConsistRowDelegate(QStyledItemDelegate):
+    """Paints one consist row (name, OK / broken status, users) straight onto
+    the list. A widget per row took over a minute to build for a few
+    thousand consists; painting only the visible rows is instant."""
 
-        tip = [name, f"Broken — {health.problem}" if health.broken else "No problems found"]
-        if health.missing:
-            tip.append(_limited_lines(
-                [f"{e.kind}: {e.name}  ({e.folder})" for e in health.missing]))
-        if self._usage.used_by:
-            tip.append("Used by:")
-            tip.append(_limited_lines(self._usage.used_by))
-        else:
-            tip.append(f"File: {self._usage.consist.filename}")
-        self.setToolTip("\n".join(tip))
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._name_font = QFont()
+        self._name_font.setWeight(QFont.Weight.DemiBold)
+        self._small_bold = QFont()
+        self._small_bold.setPixelSize(11)
+        self._small_bold.setWeight(QFont.Weight.DemiBold)
+        self._small = QFont()
+        self._small.setPixelSize(11)
 
-    def _set_elided(self, label: QLabel, text: str) -> None:
-        self._texts[label] = text
-        label.ensurePolished()   # apply the stylesheet font before measuring
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        width = self.width() - 20 if self.width() > 60 else _COL_CONSISTS - 36
-        label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width))
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802
+        return QSize(0, _ROW_HEIGHT)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        # The consists column can be dragged wider or narrower.
-        for label, text in self._texts.items():
-            self._set_elided(label, text)
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        # Background, selection and the bottom border come from the stylesheet.
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        widget = opt.widget
+        style = widget.style() if widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+
+        data = index.data(_ROW_ROLE)
+        if not data:
+            return
+        name, status, used, broken = data
+        rect = option.rect.adjusted(8, 4, -8, -4)
+        third = rect.height() / 3
+        rows = (
+            (name, self._name_font, theme.ERROR if broken else theme.TEXT),
+            (status, self._small_bold, theme.ERROR if broken else theme.SUCCESS),
+            (used, self._small, theme.TEXT_MUTED),
+        )
+        painter.save()
+        for i, (text, font, color) in enumerate(rows):
+            painter.setFont(font)
+            painter.setPen(QColor(color))
+            line = QRect(rect.left(), int(rect.top() + i * third), rect.width(), int(third))
+            elided = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideRight, line.width())
+            painter.drawText(line, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
+        painter.restore()
 
 
 # ── Consist Editor page ────────────────────────────────────────────────────────
@@ -139,6 +151,7 @@ class ConsistEditorPage(QWidget):
         self._worker: Worker | None = None
         self._previewer = None
         self._stock_fixer = None
+        self._auto_fixer: AutoFixer | None = None
         self._build_ui()
         self._overlay = BusyOverlay(self)
         self._refresh_button_states()
@@ -147,6 +160,8 @@ class ConsistEditorPage(QWidget):
         self._file_service = fs
         self._catalog.set_file_service(fs)
         locator = ShapeLocator(fs) if fs else None
+        self._content.set_file_fn(
+            (lambda e: fs.stock_file(e.kind, e.name, e.folder)) if fs else (lambda _e: None))
         self._content.set_length_fn(
             (lambda e: locator.stock_length(e.kind, e.name, e.folder)) if locator
             else (lambda _e: None))
@@ -162,6 +177,11 @@ class ConsistEditorPage(QWidget):
     def set_stock_fixer(self, fixer) -> None:
         """Enables "Replace all in all consists" (edits other .con files)."""
         self._stock_fixer = fixer
+
+    def set_auto_fixer(self, auto_fixer: AutoFixer | None) -> None:
+        """Enables the Auto Fix button for the open consist."""
+        self._auto_fixer = auto_fixer
+        self._refresh_button_states()
 
     def set_shape_previewer(self, previewer) -> None:
         self._previewer = previewer
@@ -218,6 +238,8 @@ class ConsistEditorPage(QWidget):
             f"QListWidget::item {{ padding: 0; border-bottom: 1px solid {theme.BORDER}; }}"
             f"QListWidget::item:selected {{ background: {theme.SELECTION}; }}"
         )
+        self._consist_list.setItemDelegate(_ConsistRowDelegate(self._consist_list))
+        self._consist_list.setUniformItemSizes(True)
         self._consist_list.currentRowChanged.connect(self._on_consist_selected)
         col1.addWidget(self._consist_list, 1)
         body.addWidget(col1_host)
@@ -226,6 +248,7 @@ class ConsistEditorPage(QWidget):
         self._content = ConsistContentPanel(COL_CONTENT)
         self._content.set_exists_fn(self._stock_exists)
         self._content.edited.connect(self._mark_dirty)
+        self._content.edited.connect(self._update_auto_fix_button)
         self._content.current_entry_changed.connect(self._on_content_selected)
         self._content.unit_replaced.connect(
             lambda old, new: self._set_status(
@@ -275,6 +298,12 @@ class ConsistEditorPage(QWidget):
         self._status_lbl = QLabel("")
         self._status_lbl.setTextFormat(Qt.TextFormat.RichText)
         file_row.addWidget(self._status_lbl, 1)
+        self._auto_fix_btn = QPushButton("⚡  Auto Fix")
+        self._auto_fix_btn.setToolTip(
+            "Replace this consist's missing engines and wagons with matching stock "
+            "from your trainset. Nothing is saved until you click Save Changes.")
+        self._auto_fix_btn.clicked.connect(self._run_auto_fix)
+        file_row.addWidget(self._auto_fix_btn)
         self._save_btn = QPushButton("Save Changes")
         self._save_btn.setObjectName("primary")
         self._save_btn.clicked.connect(self._save)
@@ -286,6 +315,7 @@ class ConsistEditorPage(QWidget):
         self._strip = ConsistStrip()
         self._strip.make_resizable()
         self._strip.bind_list(self._content.list_widget)
+        self._strip.unit_menu_requested.connect(self._content.show_unit_menu)
 
         rows = QSplitter(Qt.Orientation.Vertical)
         rows.setChildrenCollapsible(False)
@@ -400,11 +430,14 @@ class ConsistEditorPage(QWidget):
         self._broken_only.blockSignals(False)
 
         self._consist_list.blockSignals(True)
+        self._consist_list.setUpdatesEnabled(False)
         for usage, health in zip(self._usages, self._health):
             item = QListWidgetItem()
-            item.setSizeHint(QSize(0, _ROW_HEIGHT))
+            lines, tip = _row_data(usage, health)
+            item.setData(_ROW_ROLE, lines)
+            item.setToolTip(tip)
             self._consist_list.addItem(item)
-            self._consist_list.setItemWidget(item, _ConsistRow(usage, health))
+        self._consist_list.setUpdatesEnabled(True)
         self._consist_list.blockSignals(False)
         self._update_summary()
 
@@ -463,9 +496,11 @@ class ConsistEditorPage(QWidget):
 
     def _set_health(self, row: int, health: ConsistHealth) -> None:
         self._health[row] = health
-        widget = self._consist_list.itemWidget(self._consist_list.item(row))
-        if isinstance(widget, _ConsistRow):
-            widget.set_health(health)
+        item = self._consist_list.item(row)
+        if item is not None:
+            lines, tip = _row_data(self._usages[row], health)
+            item.setData(_ROW_ROLE, lines)
+            item.setToolTip(tip)
         self._update_summary()
 
     def _update_summary(self) -> None:
@@ -608,6 +643,104 @@ class ConsistEditorPage(QWidget):
         self._save_btn.setEnabled(can_edit)
         self._content.set_editable(can_edit)
         self._catalog.set_editable(can_edit)
+        self._update_auto_fix_button()
+
+    # ── Auto Fix (the open consist only) ─────────────────────────────────
+
+    def _missing_units(self) -> list[tuple[str, str, str]]:
+        """(kind 'engine'/'wagon', name, folder) of every unit whose stock is missing."""
+        return [(e.kind.lower(), e.name, e.folder) for e in self._content.entries()
+                if not self._stock_exists(e)]
+
+    def _update_auto_fix_button(self) -> None:
+        if not hasattr(self, "_auto_fix_btn"):
+            return
+        can_edit = self._current is not None and not self._current.parse_error
+        missing = len(self._missing_units()) if can_edit else 0
+        self._auto_fix_btn.setEnabled(self._auto_fixer is not None and missing > 0)
+        self._auto_fix_btn.setObjectName("primary" if missing else "")
+        self._auto_fix_btn.style().unpolish(self._auto_fix_btn)
+        self._auto_fix_btn.style().polish(self._auto_fix_btn)
+
+    def _run_auto_fix(self) -> None:
+        missing = self._missing_units()
+        if not self._auto_fixer or not missing or self._current is None:
+            return
+        if self._worker and self._worker.isRunning():
+            return
+        need_lhb = AutoFixer.has_missing_lhb(missing)
+        need_freight = AutoFixer.has_missing_freight(missing)
+        if not need_lhb and not need_freight:
+            self._confirm_auto_fix(missing, None, None)
+            return
+        # Find out whose LHB coaches / freight wagons are installed first.
+        fixer = self._auto_fixer
+        self._set_busy(True, "Checking which coaches and wagons are in your trainset…")
+        self._worker = Worker(lambda progress=None: (
+            fixer.available_lhb_makers() if need_lhb else None,
+            fixer.available_freight_makers() if need_freight else None))
+        self._worker.succeeded.connect(
+            lambda makers: (self._set_busy(False), self._confirm_auto_fix(missing, *makers)))
+        self._worker.error.connect(self._on_auto_fix_error)
+        self._worker.start()
+
+    def _confirm_auto_fix(self, missing, lhb_makers, freight_makers) -> None:
+        units = len(missing)
+        settings = SettingsService.instance()
+        name = self._current.name if self._current else "this consist"
+        dialog = AutoFixConfirmDialog(
+            units, lhb_makers, settings.get("auto_fix_lhb_maker", ""), parent=self,
+            freight_makers=freight_makers,
+            freight_default=settings.get("auto_fix_freight_maker", ""),
+            near_default=settings.get("auto_fix_near_matches", True),
+            text=(f"Look for matching stock in your trainset for the {units:,} missing "
+                  f"unit{'s' if units != 1 else ''} in <b>{name}</b> and put it in their "
+                  "place?<br><br>Nothing is saved until you click <b>Save Changes</b>."))
+        if dialog.exec() != AutoFixConfirmDialog.DialogCode.Accepted:
+            return
+        lhb, freight = dialog.lhb_preference, dialog.freight_preference
+        if lhb:
+            settings.set("auto_fix_lhb_maker", lhb)
+        near = dialog.near_matches if freight_makers is not None else False
+        if freight_makers is not None:
+            settings.set("auto_fix_near_matches", near)
+        if freight_makers:
+            settings.set("auto_fix_freight_maker", freight)
+
+        fixer = self._auto_fixer
+        self._set_busy(True, "Finding substitutes, please wait…")
+        self._worker = Worker(lambda progress=None: fixer.suggest(missing, progress, lhb, freight, near))
+        self._worker.progress.connect(
+            lambda pct, msg: self._overlay.set_progress(pct, f"Finding substitutes, please wait…\n{msg}"))
+        self._worker.succeeded.connect(self._on_auto_fix_done)
+        self._worker.error.connect(self._on_auto_fix_error)
+        self._worker.start()
+
+    def _on_auto_fix_done(self, result) -> None:
+        self._set_busy(False)
+        for item in result.replaced:
+            old = StockEntry(kind=item.kind.capitalize(), name=item.name, folder=item.folder,
+                             uid=None, flip=False)
+            self._content.replace_matching(
+                old, item.kind.capitalize(), item.new_name, item.new_folder)
+        units = sum(i.units for i in result.replaced)
+        left = sum(i.units for i in result.left)
+        if units:
+            text = f"Auto Fix replaced {units} unit{'s' if units != 1 else ''}"
+            if left:
+                text += f", {left} left to fix by hand"
+            self._set_status(text + " — click Save Changes to keep it",
+                             theme.WARNING if left else theme.SUCCESS)
+        else:
+            self._set_status("Auto Fix found no suitable substitute", theme.WARNING)
+        self.status_message.emit(f"Auto Fix: {units} replaced, {left} left")
+        AutoFixResultDialog(result, parent=self, pending=True).exec()
+        self._update_auto_fix_button()
+
+    def _on_auto_fix_error(self, msg: str) -> None:
+        self._set_busy(False)
+        self._set_status(f"Auto Fix failed: {msg}", theme.ERROR)
+        self.status_message.emit(f"Auto Fix failed: {msg}")
 
     def _mark_dirty(self) -> None:
         self._dirty = True
@@ -655,6 +788,7 @@ class ConsistEditorPage(QWidget):
         self._search.setEnabled(not busy)
         if busy:
             self._save_btn.setEnabled(False)
+            self._auto_fix_btn.setEnabled(False)
             self._content.set_editable(False)
             self._catalog.set_editable(False)
             self._overlay.start(message)
