@@ -9,6 +9,8 @@ from PySide6.QtWidgets import QApplication, QDialog
 from PySide6.QtGui import QIcon
 from PySide6.QtCore import Qt
 
+from version import __version__
+
 from ui.main_window import MainWindow
 from ui.splash_screen import SplashScreen
 from ui.license_dialog import LicenseDialog, RevocationCheck
@@ -19,7 +21,7 @@ from services.license_service import LicenseService
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("MSTS Activity Manager")
-    app.setApplicationVersion("1.0")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("Suraj Kumar Jena")
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)

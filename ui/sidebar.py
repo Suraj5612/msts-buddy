@@ -5,12 +5,14 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 from ui import theme
+from version import __version__
 
 NAV_ITEMS = [
     ("dashboard",    "⊞",  "Dashboard"),
     ("install",      "⬇",  "Install Activity"),
     ("check",        "✓",  "Check Activity"),
     ("new_consist",  "➕", "New Consist"),
+    ("all_consists", "☰",  "All Consists"),
     ("package",      "📦", "Package Activity"),
     ("delete",       "✕",  "Delete Items"),
     ("backup",       "⟳",  "Backup Manager"),
@@ -93,7 +95,7 @@ class Sidebar(QFrame):
         h_lay.setContentsMargins(20, 0, 20, 0)
         title_lbl = QLabel("MSTS Manager")
         title_lbl.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {theme.TEXT}; border: none;")
-        version_lbl = QLabel("v1.0")
+        version_lbl = QLabel(f"v{__version__}")
         version_lbl.setStyleSheet(f"font-size: 11px; color: {theme.TEXT_MUTED}; border: none;")
         h_lay.addWidget(title_lbl)
         h_lay.addWidget(version_lbl)

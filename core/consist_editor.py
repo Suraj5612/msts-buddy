@@ -68,6 +68,28 @@ class ConsistEditor:
 
         return sorted(by_key.values(), key=lambda u: u.consist.name.casefold())
 
+    def list_all_consists(self, progress=None) -> list[tuple[ConsistUsage, ConsistHealth]]:
+        """Every .con file in TRAINS\\CONSISTS with its health, for the
+        All Consists page. Reads every file, so run it off the UI thread.
+        Stock existence is memoised: most consists share the same stock."""
+        paths = self._fs.list_consist_files()
+        known: dict[tuple[str, str, str], bool] = {}
+
+        def exists(entry: StockEntry) -> bool:
+            key = (entry.kind, entry.folder.casefold(), entry.name.casefold())
+            if key not in known:
+                known[key] = self.stock_exists(entry)
+            return known[key]
+
+        result = []
+        total = len(paths) or 1
+        for i, path in enumerate(paths):
+            if progress and i % 20 == 0:
+                progress(int(i * 100 / total), path.name)
+            usage = ConsistUsage(consist=ConsistInfo(name=path.stem, con_path=path, found=True))
+            result.append((usage, self.health_of(self.load(path), exists)))
+        return sorted(result, key=lambda r: r[0].consist.name.casefold())
+
     def load(self, con_path: Path) -> OrderedConsist:
         return self._fs.parse_consist_ordered(con_path)
 
@@ -81,11 +103,12 @@ class ConsistEditor:
             return ConsistHealth(con_path=None, problem="Consist file not found")
         return self.health_of(self.load(path))
 
-    def health_of(self, consist: OrderedConsist) -> ConsistHealth:
+    def health_of(self, consist: OrderedConsist, exists=None) -> ConsistHealth:
         path = consist.file_path
         if consist.parse_error:
             return ConsistHealth(con_path=path, problem=consist.parse_error)
-        missing = [e for e in consist.entries if not self.stock_exists(e)]
+        exists = exists or self.stock_exists
+        missing = [e for e in consist.entries if not exists(e)]
         problem = ""
         if missing:
             problem = f"{len(missing)} missing item{'s' if len(missing) != 1 else ''}"

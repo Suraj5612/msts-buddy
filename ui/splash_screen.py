@@ -12,6 +12,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from ui import theme
+from version import __version__
 
 
 def _c(hex_color: str, alpha: int = 255) -> QColor:
@@ -71,7 +72,7 @@ class SplashScreen(QWidget):
     WIDTH, HEIGHT = 620, 370
     MIN_VISIBLE_MS = 1400      # don't flash past on fast machines
 
-    def __init__(self, version: str = "1.0") -> None:
+    def __init__(self, version: str = __version__) -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint

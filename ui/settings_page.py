@@ -23,6 +23,7 @@ class SettingsPage(QWidget):
         self._settings = None
         self._cache_builder = None
         self._disk_cache = None
+        self._mesh_cache = None
         self._cache_worker: Worker | None = None
         self._cache_running = False       # set before the thread actually starts
         self._cache_cancel = threading.Event()
@@ -33,9 +34,10 @@ class SettingsPage(QWidget):
         self._settings = settings
         self._load()
 
-    def set_cache_builder(self, builder, disk_cache) -> None:
+    def set_cache_builder(self, builder, disk_cache, mesh_cache=None) -> None:
         self._cache_builder = builder
         self._disk_cache = disk_cache
+        self._mesh_cache = mesh_cache
         self._refresh_cache_stats()
         self._update_cache_buttons()
 
@@ -154,8 +156,10 @@ class SettingsPage(QWidget):
             self._cache_stats_lbl.setText("Set your MSTS folder above to enable the preview cache.")
             return
         count, size = self._disk_cache.stats()
+        models, msize = self._mesh_cache.stats() if self._mesh_cache else (0, 0)
         self._cache_stats_lbl.setText(
-            f"Cached pictures: <b>{count:,}</b> &nbsp;·&nbsp; disk used: <b>{size / (1024 * 1024):.1f} MB</b>")
+            f"Cached pictures: <b>{count:,}</b> &nbsp;·&nbsp; saved 3D models: <b>{models:,}</b>"
+            f" &nbsp;·&nbsp; disk used: <b>{(size + msize) / (1024 * 1024):.1f} MB</b>")
 
     @staticmethod
     def _fmt_eta(seconds: float) -> str:
@@ -239,12 +243,13 @@ class SettingsPage(QWidget):
             return
         if QMessageBox.question(
             self, "Clear preview cache",
-            "Delete all cached preview pictures? They will be re-rendered as needed "
-            "(or by Build Full Preview Cache).",
+            "Delete all cached preview pictures and saved 3D models? They will be "
+            "rebuilt as needed (or by Build Full Preview Cache).",
         ) != QMessageBox.StandardButton.Yes:
             return
         removed = self._disk_cache.clear()
-        self._cache_status_lbl.setText(f"Removed {removed:,} cached pictures.")
+        models = self._mesh_cache.clear() if self._mesh_cache else 0
+        self._cache_status_lbl.setText(f"Removed {removed:,} cached pictures and {models:,} saved 3D models.")
         self._refresh_cache_stats()
 
     def _stop_cache_build_on_exit(self) -> None:

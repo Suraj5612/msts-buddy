@@ -1,3 +1,10 @@
 venv
 build/
 dist/
+
+cache/
+
+# License signing key - never commit
+license_backend/private_key*
+
+installer/output/

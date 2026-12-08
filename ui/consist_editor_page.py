@@ -1,13 +1,14 @@
 from __future__ import annotations
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, Signal
+from PySide6.QtCore import Qt, QSize, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
 from ui import theme
+from services.settings_service import SettingsService
 from services.shape_service import ShapeLocator
 from ui.widgets import BusyOverlay, SectionTitle, Separator, Worker
 from ui.shape_preview_widget import ShapePreviewWidget
@@ -22,6 +23,12 @@ from models.consist import OrderedConsist, StockEntry
 _COL_CONSISTS = 270
 COL_CONTENT = 320
 COL_CATALOG = 340
+
+# Starting splitter sizes (px); the user can drag them and the result is saved.
+_DEFAULT_COLUMNS = [230, 270, 300, 760]       # consists · content · stock · preview
+_DEFAULT_ROWS = [600, 130]                    # editor · consist strip
+_MIN_COLUMNS = [180, 260, 290, 300]
+_LAYOUT_KEY = "consist_editor_layout"
 
 _ROW_HEIGHT = 62
 _TOOLTIP_LIMIT = 12
@@ -49,6 +56,7 @@ class _ConsistRow(QWidget):
         self._name = QLabel()
         self._status = QLabel()
         self._used = QLabel()
+        self._texts: dict[QLabel, str] = {}
         for label in (self._name, self._status, self._used):
             # Long text is elided rather than widening the column.
             label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -67,43 +75,60 @@ class _ConsistRow(QWidget):
         self._set_elided(self._name, f"{mark}  {name}")
         self._set_elided(self._status,
                          f"BROKEN — {health.problem}" if health.broken else "OK")
-        self._set_elided(self._used, f"Used by: {used_by}")
+        # The All Consists page lists files, not an activity's trains.
+        self._set_elided(self._used, f"Used by: {used_by}" if used_by
+                         else f"File: {self._usage.consist.filename}")
 
         tip = [name, f"Broken — {health.problem}" if health.broken else "No problems found"]
         if health.missing:
             tip.append(_limited_lines(
                 [f"{e.kind}: {e.name}  ({e.folder})" for e in health.missing]))
-        tip.append("Used by:")
-        tip.append(_limited_lines(self._usage.used_by))
+        if self._usage.used_by:
+            tip.append("Used by:")
+            tip.append(_limited_lines(self._usage.used_by))
+        else:
+            tip.append(f"File: {self._usage.consist.filename}")
         self.setToolTip("\n".join(tip))
 
-    @staticmethod
-    def _set_elided(label: QLabel, text: str) -> None:
+    def _set_elided(self, label: QLabel, text: str) -> None:
+        self._texts[label] = text
         label.ensurePolished()   # apply the stylesheet font before measuring
         label.setTextFormat(Qt.TextFormat.PlainText)
-        label.setText(label.fontMetrics().elidedText(
-            text, Qt.TextElideMode.ElideRight, _COL_CONSISTS - 36))
+        width = self.width() - 20 if self.width() > 60 else _COL_CONSISTS - 36
+        label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        # The consists column can be dragged wider or narrower.
+        for label, text in self._texts.items():
+            self._set_elided(label, text)
 
 
 # ── Consist Editor page ────────────────────────────────────────────────────────
 
 class ConsistEditorPage(QWidget):
-    """TSRE-style consist editor for the consists used by one specific activity.
+    """TSRE-style consist editor, in one of two modes.
 
     Left to right: the activity's consists · the selected consist's content ·
     the full stock library (type filter, search, Add Beg / Add Cur / Add End) ·
     a large preview of whichever stock is selected. The whole consist is drawn
     side-on along the bottom.
 
-    Reached only via the Check Activity page's "Edit Consists" button and
-    always scoped to that activity's DependencyReport — never a global
-    browse-every-consist-on-disk page."""
+    Activity mode (default): reached via the Check Activity page's "Edit
+    Consists" button and scoped to that activity's DependencyReport.
+
+    All-consists mode (``all_consists=True``): its own sidebar entry, listing
+    every .con file in TRAINS\\CONSISTS. The list is loaded in the background
+    the first time the page is shown after services are (re)built, and again
+    on Reload."""
 
     status_message = Signal(str)
     back_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, all_consists: bool = False) -> None:
         super().__init__(parent)
+        self._all_mode = all_consists
+        self._needs_load = all_consists
         self._file_service = None
         self._editor: ConsistEditor | None = None
         self._usages: list[ConsistUsage] = []
@@ -128,6 +153,11 @@ class ConsistEditorPage(QWidget):
 
     def set_consist_editor(self, editor: ConsistEditor) -> None:
         self._editor = editor
+        if self._all_mode:
+            # New services mean a possibly different MSTS folder: reload on next show.
+            self._needs_load = True
+            if self.isVisible():
+                self.load_all()
 
     def set_stock_fixer(self, fixer) -> None:
         """Enables "Replace all in all consists" (edits other .con files)."""
@@ -146,35 +176,51 @@ class ConsistEditorPage(QWidget):
         root.setSpacing(10)
 
         header_row = QHBoxLayout()
-        header_row.addWidget(SectionTitle("Edit Consists", "Consists used by the last-checked activity"))
+        if self._all_mode:
+            header_row.addWidget(SectionTitle(
+                "All Consists", "Every consist in TRAINS\\CONSISTS — pick any one to edit"))
+        else:
+            header_row.addWidget(SectionTitle("Edit Consists", "Consists used by the last-checked activity"))
         header_row.addStretch()
-        self._back_btn = QPushButton("← Back to Check")
-        self._back_btn.setObjectName("primary")
-        self._back_btn.clicked.connect(self._on_back)
+        if self._all_mode:
+            self._back_btn = QPushButton("⟳  Reload")
+            self._back_btn.setToolTip("Re-read every consist file from disk")
+            self._back_btn.clicked.connect(self._on_reload)
+        else:
+            self._back_btn = QPushButton("← Back to Check")
+            self._back_btn.setObjectName("primary")
+            self._back_btn.clicked.connect(self._on_back)
         header_row.addWidget(self._back_btn)
         root.addLayout(header_row)
         root.addWidget(Separator())
 
-        body = QHBoxLayout()
-        body.setSpacing(14)
+        # Columns sit in a splitter: drag the bars between them to resize.
+        body = QSplitter(Qt.Orientation.Horizontal)
+        body.setChildrenCollapsible(False)
 
         # Column 1: consists used by this activity
-        col1 = QVBoxLayout()
+        col1_host = QWidget()
+        col1 = QVBoxLayout(col1_host)
+        col1.setContentsMargins(0, 0, 0, 0)
         col1.addWidget(section_label("CONSISTS"))
         self._summary_lbl = QLabel("")
         col1.addWidget(self._summary_lbl)
         self._broken_only = QCheckBox("Show broken only")
         self._broken_only.toggled.connect(self._on_broken_only_toggled)
         col1.addWidget(self._broken_only)
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("Search consists…")
+        self._search.setClearButtonEnabled(True)
+        self._search.textChanged.connect(lambda _t: self._apply_filter())
+        col1.addWidget(self._search)
         self._consist_list = QListWidget()
-        self._consist_list.setFixedWidth(_COL_CONSISTS)
         self._consist_list.setStyleSheet(
             f"QListWidget::item {{ padding: 0; border-bottom: 1px solid {theme.BORDER}; }}"
             f"QListWidget::item:selected {{ background: {theme.SELECTION}; }}"
         )
         self._consist_list.currentRowChanged.connect(self._on_consist_selected)
         col1.addWidget(self._consist_list, 1)
-        body.addLayout(col1)
+        body.addWidget(col1_host)
 
         # Column 2: content of the selected consist
         self._content = ConsistContentPanel(COL_CONTENT)
@@ -185,6 +231,8 @@ class ConsistEditorPage(QWidget):
             lambda old, new: self._set_status(
                 f"Replaced {old.name} with {new.name} — click Save Changes to keep it",
                 theme.SUCCESS))
+        self._content.setMinimumWidth(_MIN_COLUMNS[1])
+        self._content.setMaximumWidth(16777215)
         body.addWidget(self._content)
 
         # Column 3: all stock + search + add buttons
@@ -193,17 +241,28 @@ class ConsistEditorPage(QWidget):
         self._catalog.selection_changed.connect(self._on_catalog_selected)
         self._catalog.replace_requested.connect(self._on_replace_requested)
         self._catalog.enable_replace(True)
+        self._catalog.setMinimumWidth(_MIN_COLUMNS[2])
+        self._catalog.setMaximumWidth(16777215)
         body.addWidget(self._catalog)
 
-        # Column 4: large preview of the selected stock
-        col4 = QVBoxLayout()
+        # Column 4: large preview of the selected stock, filling its column
+        col4_host = QWidget()
+        col4 = QVBoxLayout(col4_host)
+        col4.setContentsMargins(0, 0, 0, 0)
         col4.addWidget(section_label("PREVIEW"))
-        self._preview = ShapePreviewWidget()
-        self._preview.setMinimumWidth(380)
-        col4.addWidget(self._preview)
-        col4.addStretch()
-        body.addLayout(col4, 1)
-        root.addLayout(body, 1)
+        self._preview = ShapePreviewWidget(fill=True)
+        col4.addWidget(self._preview, 1)
+        body.addWidget(col4_host)
+        col1_host.setMinimumWidth(_MIN_COLUMNS[0])
+        col4_host.setMinimumWidth(_MIN_COLUMNS[3])
+        for i in range(4):
+            body.setStretchFactor(i, 1 if i == 3 else 0)   # extra width goes to the preview
+
+        top = QWidget()
+        top_lay = QVBoxLayout(top)
+        top_lay.setContentsMargins(0, 0, 0, 6)
+        top_lay.setSpacing(10)
+        top_lay.addWidget(body, 1)
 
         # File row + save
         file_row = QHBoxLayout()
@@ -220,16 +279,110 @@ class ConsistEditorPage(QWidget):
         self._save_btn.setObjectName("primary")
         self._save_btn.clicked.connect(self._save)
         file_row.addWidget(self._save_btn)
-        root.addLayout(file_row)
+        top_lay.addLayout(file_row)
 
-        # Bottom: the whole consist, side-on and to scale
+        # Bottom: the whole consist, side-on and to scale. Drag the bar above
+        # it to make it shorter (it scales down) and give the preview room.
         self._strip = ConsistStrip()
+        self._strip.make_resizable()
         self._strip.bind_list(self._content.list_widget)
-        root.addWidget(self._strip)
+
+        rows = QSplitter(Qt.Orientation.Vertical)
+        rows.setChildrenCollapsible(False)
+        rows.addWidget(top)
+        rows.addWidget(self._strip)
+        rows.setStretchFactor(0, 1)
+        rows.setStretchFactor(1, 0)
+        root.addWidget(rows, 1)
+
+        self._columns, self._rows = body, rows
+        for splitter in (body, rows):
+            splitter.setHandleWidth(7)
+            splitter.setStyleSheet(
+                f"QSplitter::handle {{ background: {theme.BORDER}; margin: 0 2px; }}"
+                f"QSplitter::handle:vertical {{ margin: 2px 0; }}"
+                f"QSplitter::handle:hover {{ background: {theme.ACCENT_HOVER}; }}")
+            splitter.splitterMoved.connect(lambda *_a: self._save_layout_timer.start())
+        self._save_layout_timer = QTimer(self)
+        self._save_layout_timer.setSingleShot(True)
+        self._save_layout_timer.setInterval(400)
+        self._save_layout_timer.timeout.connect(self._save_layout)
+        self._restore_layout()
+
+    # ── Splitter sizes (shared by Edit Consists and All Consists) ────────
+
+    def _restore_layout(self) -> None:
+        saved = SettingsService.instance().get(_LAYOUT_KEY) or {}
+        cols, rows = saved.get("columns"), saved.get("rows")
+        ok = lambda v, n: isinstance(v, list) and len(v) == n and all(isinstance(x, int) and x > 0 for x in v)
+        self._columns.setSizes(cols if ok(cols, 4) else _DEFAULT_COLUMNS)
+        self._rows.setSizes(rows if ok(rows, 2) else _DEFAULT_ROWS)
+
+    def _save_layout(self) -> None:
+        SettingsService.instance().set(
+            _LAYOUT_KEY, {"columns": self._columns.sizes(), "rows": self._rows.sizes()})
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        # The other consist page may have saved a new layout meanwhile.
+        if not self._save_layout_timer.isActive():
+            self._restore_layout()
+        super().showEvent(event)
+        if self._all_mode and self._needs_load:
+            self.load_all()
 
     # ── Entry point ──────────────────────────────────────────────────────
 
     def show_report(self, report: DependencyReport, act_path: Path | None = None) -> None:
+        usages = self._editor.list_consists_for_report(report) if self._editor else []
+        health = [self._editor.check_health(u.consist) for u in usages]
+        self._populate(usages, health, "This activity has no consists to edit")
+
+    # ── All Consists mode ────────────────────────────────────────────────
+
+    def load_all(self) -> None:
+        """Read every consist on disk in the background, then list them."""
+        if not self._all_mode:
+            return
+        if not self._editor:
+            self._populate([], [], "Set your MSTS folder in Settings first")
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._needs_load = False
+        editor = self._editor
+        self._set_busy(True, "Reading all consists, please wait…")
+        self._worker = Worker(lambda progress=None: editor.list_all_consists(progress))
+        self._worker.progress.connect(
+            lambda pct, name: self._overlay.set_progress(
+                pct, f"Reading all consists, please wait…\n{name}"))
+        self._worker.succeeded.connect(self._on_all_loaded)
+        self._worker.error.connect(self._on_load_all_error)
+        self._worker.start()
+
+    def _on_all_loaded(self, rows) -> None:
+        self._set_busy(False)
+        self._populate([u for u, _h in rows], [h for _u, h in rows],
+                       "No consist files found in TRAINS\\CONSISTS")
+        broken = sum(h.broken for _u, h in rows)
+        self.status_message.emit(
+            f"Loaded {len(rows)} consists" + (f" — {broken} broken" if broken else ""))
+
+    def _on_load_all_error(self, msg: str) -> None:
+        self._set_busy(False)
+        self._needs_load = True
+        self._populate([], [], "Could not read the consists folder")
+        self._set_status(f"Error: {msg}", theme.ERROR)
+
+    def _on_reload(self) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+        self._dirty = False
+        self.load_all()
+
+    # ── Shared list population ───────────────────────────────────────────
+
+    def _populate(self, usages: list[ConsistUsage], health: list[ConsistHealth],
+                  empty_message: str) -> None:
         self._dirty = False
         self._current = None
         self._previous_row = None
@@ -239,8 +392,8 @@ class ConsistEditorPage(QWidget):
         self._file_lbl.setText("—")
         self._status_lbl.setText("")
 
-        self._usages = self._editor.list_consists_for_report(report) if self._editor else []
-        self._health = [self._editor.check_health(u.consist) for u in self._usages]
+        self._usages = usages
+        self._health = health
 
         self._broken_only.blockSignals(True)
         self._broken_only.setChecked(False)
@@ -259,7 +412,7 @@ class ConsistEditorPage(QWidget):
         if self._usages:
             self._consist_list.setCurrentRow(0)
         else:
-            self._content.set_title("This activity has no consists to edit")
+            self._content.set_title(empty_message)
 
         self._refresh_button_states()
 
@@ -332,10 +485,14 @@ class ConsistEditorPage(QWidget):
 
     def _apply_filter(self) -> None:
         only_broken = self._broken_only.isChecked()
+        needle = self._search.text().strip().casefold()
         current = self._consist_list.currentRow()
         for row in range(min(self._consist_list.count(), len(self._health))):
             # The open consist stays visible even once it has been fixed.
-            hidden = only_broken and not self._health[row].broken and row != current
+            consist = self._usages[row].consist
+            unmatched = bool(needle) and needle not in consist.name.casefold() \
+                and needle not in consist.filename.casefold()
+            hidden = row != current and (unmatched or (only_broken and not self._health[row].broken))
             self._consist_list.setRowHidden(row, hidden)
 
     def _on_broken_only_toggled(self, checked: bool) -> None:
@@ -415,11 +572,17 @@ class ConsistEditorPage(QWidget):
         else:
             self._set_status(result.message, theme.WARNING)
 
-        # Other consists in the list may be fixed now.
+        # Other consists in the list may be fixed now. In All Consists mode,
+        # re-reading every file here would freeze the UI: recheck only the
+        # files the replace touched.
         if self._editor:
+            changed = {str(n).casefold() for n in result.updated}
             for row, usage in enumerate(self._usages):
-                if row != self._consist_list.currentRow():
-                    self._set_health(row, self._editor.check_health(usage.consist))
+                if row == self._consist_list.currentRow():
+                    continue
+                if self._all_mode and usage.consist.filename.casefold() not in changed:
+                    continue
+                self._set_health(row, self._editor.check_health(usage.consist))
         # The open consist's file changed on disk too; with no other unsaved
         # edits, reload it so the page matches the file.
         if not was_dirty and self._current is not None and self._editor:
@@ -489,6 +652,7 @@ class ConsistEditorPage(QWidget):
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._back_btn.setEnabled(not busy)
         self._consist_list.setEnabled(not busy)
+        self._search.setEnabled(not busy)
         if busy:
             self._save_btn.setEnabled(False)
             self._content.set_editable(False)

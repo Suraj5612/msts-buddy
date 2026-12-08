@@ -153,7 +153,7 @@ def parse_text_shape(text: str, max_tris: int | None = None) -> RawShape:
     matrices: list[np.ndarray] = []
     msec = _section(head, "matrices")
     if msec:
-        for m in re.finditer(r"matrix\s+\S+\s*\(([^)]*)\)", head[msec[0]:msec[1]]):
+        for m in re.finditer(r"\bmatrix\b[^()]*\(([^)]*)\)", head[msec[0]:msec[1]]):
             v = _nums(m.group(1), np.float64)
             matrices.append(v if v.size == 12 else np.array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], float))
 
@@ -185,7 +185,7 @@ def parse_text_shape(text: str, max_tris: int | None = None) -> RawShape:
     psec = _section(head, "prim_states")
     if psec:
         pat = re.compile(
-            r"prim_state\s*(?:[^\s(]+)?\s*\(\s*\w+\s+(\d+)\s+"
+            r"\bprim_state\b[^()]*\(\s*\w+\s+(\d+)\s+"  # names may contain spaces
             r"tex_idxs\s*\(\s*(\d+)((?:\s+-?\d+)*)\s*\)\s*"
             r"[-+\d.eE]+\s+(\d+)\s+(\d+)")
         for m in pat.finditer(head[psec[0]:psec[1]]):
@@ -339,6 +339,34 @@ def load_shape(path: Path, max_tris: int | None = None) -> ShapeMesh:
 
 # ── locating a stock item's shape + textures ────────────────────────────────
 
+@dataclass(frozen=True)
+class ShapeAttachment:
+    """An extra shape drawn with the stock (Open Rails FreightAnimStatic)."""
+    path: Path
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    flip: bool = False
+
+
+def _numbers(text: str) -> list[float]:
+    return [float(n) for n in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", text)]
+
+
+def _blocks_named(text: str, keyword: str) -> list[str]:
+    """Bodies of every `keyword ( ... )` block, matched by paren depth."""
+    bodies = []
+    for m in re.finditer(rf"\b{keyword}\s*\(", text, re.IGNORECASE):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            c = text[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        bodies.append(text[m.end():i - 1])
+    return bodies
+
+
 class ShapeLocator:
     """Maps an engine/wagon reference to its .s file and texture files on disk.
     All filesystem lookups go through FileService so they share its cached,
@@ -347,6 +375,7 @@ class ShapeLocator:
     def __init__(self, file_service) -> None:
         self._fs = file_service
         self._lengths: dict[tuple[str, str, str], float | None] = {}
+        self._attachments: dict[tuple[str, str, str], list[ShapeAttachment]] = {}
 
     def stock_dir(self, folder: str) -> Path:
         return self._fs.trainset_dir / folder
@@ -391,7 +420,7 @@ class ShapeLocator:
                 if found:
                     return found
         if depth < 3:
-            for m in re.finditer(rf"include\s*\(\s*{_STR}", text, re.IGNORECASE):
+            for m in re.finditer(rf"\binclude\s*\(\s*{_STR}", text, re.IGNORECASE):
                 inc = self._resolve(stock_file.parent, m.group(1))
                 if inc and inc != stock_file:
                     found = self._shape_ref_in(inc, depth + 1)
@@ -483,15 +512,82 @@ class ShapeLocator:
             return None
         return self._shape_ref_in(stock) or self._fs._find_existing_file(directory, name + ".s")
 
-    def find_texture(self, shape_path: Path, image_name: str) -> Path | None:
+    def find_attachments(self, kind: str, name: str, folder: str) -> list["ShapeAttachment"]:
+        """Extra shapes drawn together with the stock's main shape. Cached.
+
+        * Open Rails `ORTSFreightAnims ( FreightAnimStatic ( Shape(..) Offset(..)
+          Flip() ) )` — trainboards, markings, zone logos, interiors, static loads.
+        * Open Rails `FreightAnimContinuous ( Shape(..) MaxHeight(..)
+          FullAtStart(1) )` — a load; shown full (raised to MaxHeight) only when
+          the wagon starts loaded, since that's what the game shows.
+        * Classic MSTS `FreightAnim ( shape.s max min [flag] )` — always drawn at
+          its modelled position (packs use it for markings, zone logos, cabs,
+          coal/tarp loads). One naming the main shape itself is skipped.
+
+        Shape paths are relative to the stock file's folder ("//sub/x.s" and
+        "../other/x.s" both work)."""
+        key = (kind, name.casefold(), folder.casefold())
+        cached = self._attachments.get(key)
+        if cached is not None:
+            return cached
+        found: list[ShapeAttachment] = []
+        ext = ".eng" if kind == "Engine" else ".wag"
+        stock = self._fs._find_existing_file(self.stock_dir(folder), name + ext)
+        if stock is not None:
+            try:
+                text = self._stock_text(stock)
+            except Exception:
+                text = ""
+            main = self.find_shape(kind, name, folder)
+
+            def add(ref: str, offset=(0.0, 0.0, 0.0), flip: bool = False) -> None:
+                path = self._resolve(stock.parent, ref)
+                if path is None or path == main:
+                    return
+                found.append(ShapeAttachment(path, offset, flip))
+
+            for body in _blocks_named(text, "FreightAnimStatic"):
+                m = re.search(rf"\bShape\s*\(\s*{_STR}", body, re.IGNORECASE)
+                if not m:
+                    continue
+                offset = (0.0, 0.0, 0.0)
+                om = re.search(r"\bOffset\s*\(([^)]*)\)", body, re.IGNORECASE)
+                if om:
+                    nums = _numbers(om.group(1))
+                    if len(nums) >= 3:
+                        offset = (nums[0], nums[1], nums[2])
+                flip = re.search(r"\bFlip\s*\(\s*\)", body, re.IGNORECASE) is not None
+                add(m.group(1), offset, flip)
+
+            for body in _blocks_named(text, "FreightAnimContinuous"):
+                m = re.search(rf"\bShape\s*\(\s*{_STR}", body, re.IGNORECASE)
+                full = re.search(r"\bFullAtStart\s*\(\s*(1|true)\b", body, re.IGNORECASE)
+                if not m or not full:
+                    continue
+                hm = re.search(r"\bMaxHeight\s*\(([^)]*)\)", body, re.IGNORECASE)
+                height = (_numbers(hm.group(1)) or [0.0])[0] if hm else 0.0
+                add(m.group(1), (0.0, height, 0.0))
+
+            for m in re.finditer(rf"(?<![A-Za-z])FreightAnim\s*\(\s*{_STR}", text, re.IGNORECASE):
+                add(m.group(1))
+        self._attachments[key] = found
+        return found
+
+    def find_texture(self, shape_path: Path, image_name: str,
+                     stock_dir: Path | None = None) -> Path | None:
         """Shapes name `.ace` files but packs often ship `.dds` instead (or the
         reverse), so try the stem with both extensions, then the shared TEXTURES
-        folder next to the stock folders."""
+        folder next to the stock folders. `stock_dir` adds the owning stock's
+        folder for attached (FreightAnimStatic) shapes, whose textures often
+        live with the wagon rather than next to the attached .s."""
         stem = Path(image_name).stem
         wanted = [image_name, stem + ".ace", stem + ".dds"]
-        base = shape_path.parent
-        variants = [base / v for v in ("TEXTURES", "TEXTURE", "NIGHT", "SNOW", "WINTER", "AUTUMN", "SPRING")]
-        for directory in (base, *variants,
+        _subdirs = ("TEXTURES", "TEXTURE", "NIGHT", "SNOW", "WINTER", "AUTUMN", "SPRING")
+        bases = [shape_path.parent]
+        if stock_dir is not None and stock_dir != shape_path.parent:
+            bases.append(stock_dir)
+        local = [d for b in bases for d in (b, *(b / v for v in _subdirs))]
+        for directory in (*local,
                           self._fs.trainset_dir / "TEXTURES", self._fs.root / "GLOBAL" / "TEXTURES"):
             if not directory.exists():
                 continue
