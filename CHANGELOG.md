@@ -7,7 +7,7 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
-## 1.4 - 2026-12-08
+## 1.5 - 2026-12-08
 
 ### Added
 - **Automatic updates** – the tool tells you when a new version is out and installs it for you.
