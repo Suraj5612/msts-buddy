@@ -1,11 +1,11 @@
 @echo off
 rem Builds build\release\MSTSActivityManager\ (PyInstaller) and then
 rem installer\output\MSTSActivityManager-Setup-<version>.exe (Inno Setup).
-rem Usage:  build_installer.bat [version]      e.g.  build_installer.bat 1.1
+rem Usage:  build_installer.bat [version]      e.g.  build_installer.bat 1.3
 setlocal
 cd /d "%~dp0"
 set VERSION=%~1
-if "%VERSION%"=="" set VERSION=1.0
+if "%VERSION%"=="" set VERSION=1.3
 
 call venv\Scripts\activate.bat || goto :fail
 

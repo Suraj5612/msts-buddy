@@ -15,6 +15,8 @@ _LABEL_H = 26             # "E 1" / "C 2" row above each unit
 _IMAGE_H = 140            # side render height (SIDE_Y_RANGE span * SIDE_PPM, rounded up)
 _NAME_H = 24              # stock name row below each unit
 _GAP = 8
+NATURAL_H = _LABEL_H + _IMAGE_H + _NAME_H   # full-size strip content height
+_MIN_SCALE = 0.4
 _DEFAULT_LEN_M = 18.0     # placeholder width until a unit's real length is known
 _YELLOW = "#e6d34a"
 _ENGINE_RED = "#ff5a3c"
@@ -43,7 +45,9 @@ class _Canvas(QWidget):
         super().__init__()
         self.units: list[_Unit] = []
         self.selected = -1
-        self.setMinimumHeight(_LABEL_H + _IMAGE_H + _NAME_H)
+        self.scale = 1.0          # < 1 when the strip has been dragged shorter
+        self._natural_w = 10
+        self.setMinimumHeight(int(NATURAL_H * _MIN_SCALE))
         self._label_font = QFont()
         self._label_font.setPixelSize(15)
         self._label_font.setBold(True)
@@ -56,24 +60,30 @@ class _Canvas(QWidget):
             u.w = u.pixmap.width() if u.pixmap else int(_DEFAULT_LEN_M * SIDE_PPM)
             u.x = x
             x += u.w + _GAP
-        self.setFixedSize(max(x, 10), _LABEL_H + _IMAGE_H + _NAME_H)
+        self._natural_w = max(x, 10)
+        self.setFixedSize(max(int(self._natural_w * self.scale), 10), int(NATURAL_H * self.scale))
         self.update()
 
     def sizeHint(self) -> QSize:
-        return QSize(self.width(), _LABEL_H + _IMAGE_H + _NAME_H)
+        return QSize(self.width(), int(NATURAL_H * self.scale))
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(PREVIEW_BG))
-        clip = event.rect()
+        # Lay out and draw at natural size; the painter shrinks it to fit.
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.scale(self.scale, self.scale)
+        r = event.rect()
+        clip = QRect(int(r.left() / self.scale), 0, int(r.width() / self.scale) + 2, NATURAL_H)
         fm = QFontMetrics(self._name_font)
         for i, u in enumerate(self.units):
             if u.x + u.w < clip.left() or u.x > clip.right():
                 continue
             if i == self.selected:
-                p.fillRect(QRect(u.x - 4, 2, u.w + 8, self.height() - 4), QColor(31, 111, 235, 60))
+                p.fillRect(QRect(u.x - 4, 2, u.w + 8, NATURAL_H - 4), QColor(31, 111, 235, 60))
                 p.setPen(QPen(QColor(theme.ACCENT), 1))
-                p.drawRect(QRect(u.x - 4, 2, u.w + 8, self.height() - 5))
+                p.drawRect(QRect(u.x - 4, 2, u.w + 8, NATURAL_H - 5))
 
             # "E 1" / "C 2" above the unit
             p.setFont(self._label_font)
@@ -101,7 +111,7 @@ class _Canvas(QWidget):
         p.end()
 
     def mousePressEvent(self, e: QMouseEvent) -> None:  # noqa: N802
-        x = e.position().x()
+        x = e.position().x() / self.scale
         for i, u in enumerate(self.units):
             if u.x - _GAP / 2 <= x <= u.x + u.w + _GAP / 2:
                 self.unit_clicked.emit(i)
@@ -130,10 +140,25 @@ class ConsistStrip(QScrollArea):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setFixedHeight(_LABEL_H + _IMAGE_H + _NAME_H + 18)
+        self.setFixedHeight(NATURAL_H + 18)
         self.setStyleSheet(f"QScrollArea {{ background:{PREVIEW_BG}; border:1px solid {theme.BORDER}; }}")
         self._jobs = PreviewJobs.shared()
         self._jobs.done.connect(self._on_done)
+
+    def make_resizable(self) -> None:
+        """Let a splitter set the strip's height: its content then scales down
+        to fit (down to _MIN_SCALE) instead of being cropped."""
+        self.setMinimumHeight(int(NATURAL_H * _MIN_SCALE) + 18)
+        self.setMaximumHeight(NATURAL_H + 18)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        bar = self.horizontalScrollBar()
+        room = self.height() - 2 - (bar.sizeHint().height() if self._canvas.width() > self.width() else 0)
+        scale = min(1.0, max(_MIN_SCALE, room / NATURAL_H))
+        if abs(scale - self._canvas.scale) > 0.005:
+            self._canvas.scale = scale
+            self._canvas.relayout()
 
     def set_previewer(self, previewer: ShapePreviewer | None) -> None:
         self._previewer = previewer
@@ -179,9 +204,15 @@ class ConsistStrip(QScrollArea):
         model = stock_list.model()
         for sig in (model.rowsInserted, model.rowsRemoved, model.rowsMoved,
                     model.dataChanged, model.modelReset):
-            sig.connect(lambda *_a: self._sync.start())
+            sig.connect(lambda *_a: self._schedule_sync())
         stock_list.currentRowChanged.connect(self.set_selected)
         self.unit_clicked.connect(stock_list.setCurrentRow)
+
+    def _schedule_sync(self) -> None:
+        try:
+            self._sync.start()
+        except RuntimeError:     # list emptied while the window is being torn down
+            pass
 
     def _refresh_from_list(self) -> None:
         lst = self._list
@@ -198,7 +229,8 @@ class ConsistStrip(QScrollArea):
         self._canvas.update()
         if 0 <= index < len(self._canvas.units):
             u = self._canvas.units[index]
-            self.ensureVisible(u.x + u.w // 2, 0, u.w // 2 + _GAP + 20, 0)
+            sc = self._canvas.scale
+            self.ensureVisible(int((u.x + u.w // 2) * sc), 0, int((u.w // 2 + _GAP + 20) * sc), 0)
 
     # ── internals ────────────────────────────────────────────────────────
 

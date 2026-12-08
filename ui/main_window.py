@@ -11,6 +11,7 @@ from services.logger_service import LoggerService
 from services.file_service import FileService
 from services.backup_service import BackupService
 from services.app_paths import app_root
+from version import __version__
 from core.activity_installer import ActivityInstaller
 from core.activity_checker import ActivityChecker
 from core.activity_packager import ActivityPackager
@@ -46,7 +47,7 @@ class MainWindow(QMainWindow):
         self._fs: FileService | None = None
         self._backup_svc: BackupService | None = None
 
-        self.setWindowTitle("MSTS Activity Manager v1.0")
+        self.setWindowTitle(f"MSTS Activity Manager v{__version__}")
         self.setMinimumSize(1100, 720)
         self.resize(1280, 800)
 
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
             ("check", CheckPage),
             ("missing", MissingDependenciesPage),
             ("consist_editor", ConsistEditorPage),
+            ("all_consists", lambda: ConsistEditorPage(all_consists=True)),
             ("new_consist", NewConsistPage),
             ("package", PackagePage),
             ("delete", DeletePage),
@@ -96,7 +98,7 @@ class MainWindow(QMainWindow):
         self.setStatusBar(sb)
         self._status_lbl = QLabel("Ready")
         sb.addWidget(self._status_lbl)
-        sb.addPermanentWidget(QLabel("MSTS Activity Manager v1.0  |  © 2026 Suraj Kumar Jena"))
+        sb.addPermanentWidget(QLabel(f"MSTS Activity Manager v{__version__}  |  © 2026 Suraj Kumar Jena"))
 
     def _wire_services(self) -> None:
         self._rebuild_services()
@@ -178,6 +180,12 @@ class MainWindow(QMainWindow):
         consist_editor_page.set_stock_fixer(stock_fixer)
         shape_previewer = ShapePreviewer(self._fs, self._logger)
         consist_editor_page.set_shape_previewer(shape_previewer)
+
+        all_consists_page: ConsistEditorPage = self._pages["all_consists"]  # type: ignore
+        all_consists_page.set_file_service(self._fs)
+        all_consists_page.set_stock_fixer(stock_fixer)
+        all_consists_page.set_shape_previewer(shape_previewer)
+        all_consists_page.set_consist_editor(consist_editor)   # last: may start loading
 
         new_consist_page: NewConsistPage = self._pages["new_consist"]  # type: ignore
         new_consist_page.set_file_service(self._fs)

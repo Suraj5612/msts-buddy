@@ -44,8 +44,13 @@ class ShapePreviewWidget(QWidget):
     when the model has loaded. Without OpenGL it falls back to the static
     draft + final CPU render. Results for a superseded selection are discarded."""
 
-    def __init__(self, parent: QWidget | None = None, show_info: bool = True) -> None:
+    def __init__(self, parent: QWidget | None = None, show_info: bool = True,
+                 fill: bool = False) -> None:
+        """fill=True: the view grows to fill all the space it is given (the
+        consist editors, where it sits in a resizable splitter); otherwise its
+        height follows its width at the render's aspect ratio."""
         super().__init__(parent)
+        self._fill = fill
         self._previewer: ShapePreviewer | None = None
         self._gen = 0
         self._pending: tuple[str, str, str] | None = None
@@ -64,9 +69,13 @@ class ShapePreviewWidget(QWidget):
         layout.setSpacing(6)
 
         self._stack = QStackedWidget()
-        self._stack.setMinimumWidth(320)
-        self._stack.setFixedHeight(180)
-        self._stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        if fill:
+            self._stack.setMinimumSize(200, 150)
+            self._stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        else:
+            self._stack.setMinimumWidth(320)
+            self._stack.setFixedHeight(180)
+            self._stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._image = QLabel()
         self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._image.setWordWrap(True)
@@ -80,7 +89,7 @@ class ShapePreviewWidget(QWidget):
             self._gl = ShapeGLView()
             self._gl.gl_failed.connect(self._on_gl_failed)
             self._stack.addWidget(self._gl)
-        layout.addWidget(self._stack)
+        layout.addWidget(self._stack, 1 if fill else 0)
 
         self._grid_host = QWidget()
         self._grid = QGridLayout(self._grid_host)
@@ -262,10 +271,16 @@ class ShapePreviewWidget(QWidget):
         if self._pixmap is None:
             return
         w = max(self._image.width() - 2, 1)
+        if self._fill:
+            h = max(self._image.height() - 2, 1)
+            self._image.setPixmap(self._pixmap.scaled(
+                w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            return
         self._image.setPixmap(self._pixmap.scaledToWidth(w, Qt.TransformationMode.SmoothTransformation))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        # keep the image area at the render's aspect ratio so nothing gets cropped
-        self._stack.setFixedHeight(max(180, int(self._stack.width() * HERO_H / HERO_W)))
+        if not self._fill:
+            # keep the image area at the render's aspect ratio so nothing gets cropped
+            self._stack.setFixedHeight(max(180, int(self._stack.width() * HERO_H / HERO_W)))
         self._fit_pixmap()
