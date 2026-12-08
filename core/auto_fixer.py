@@ -8,7 +8,10 @@ from services.logger_service import LoggerService
 from services.shape_service import ShapeLocator
 from core.activity_checker import DependencyReport
 from core.stock_fixer import StockEdit, StockFixer
-from core.stock_matcher import Candidate, LhbMaker, StockMatcher, lhb_makers, signature
+from core.stock_matcher import (
+    NEAR_MATCH, Candidate, FreightMaker, LhbMaker, StockMatcher, freight_makers, lhb_makers,
+    signature,
+)
 
 ProgressCallback = Callable[[int, str], None]
 
@@ -20,6 +23,7 @@ class AutoFixItem:
     name: str
     folder: str
     files: list[Path] = field(default_factory=list)    # consists / .act using it
+    units: int = 0               # how many units of it (single-consist fix)
     new_name: str = ""
     new_folder: str = ""
     note: str = ""               # what was matched, or why it was left
@@ -27,6 +31,11 @@ class AutoFixItem:
     @property
     def fixed(self) -> bool:
         return bool(self.new_name)
+
+    @property
+    def near(self) -> bool:
+        """Replaced by a near match (another load state, cargo or wagon type)."""
+        return self.fixed and self.note.startswith(NEAR_MATCH)
 
 
 @dataclass
@@ -50,9 +59,12 @@ class AutoFixer:
 
     def fix(self, report: DependencyReport,
             progress: ProgressCallback | None = None,
-            lhb_preference: str = "") -> AutoFixResult:
+            lhb_preference: str = "", freight_preference: str = "",
+            near_matches: bool = False) -> AutoFixResult:
         """`lhb_preference` ('vg' / 'bgpro') picks whose LHB coaches replace
-        missing ones; see StockMatcher."""
+        missing ones, `freight_preference` whose freight wagons ('' = any
+        maker); `near_matches` lets freight wagons with no exact match take a
+        near one. See StockMatcher."""
         def _progress(pct: int, message: str) -> None:
             if progress:
                 progress(pct, message)
@@ -61,26 +73,7 @@ class AutoFixer:
         items = self._collect(report, result.errors)
         if not items:
             return result
-
-        _progress(5, "Reading your trainset…")
-        self._fs.invalidate_cache()       # include stock installed just now
-        matcher = StockMatcher(self._fs.list_all_engines(), self._fs.list_all_wagons(),
-                               lhb_preference)
-        locator = ShapeLocator(self._fs)
-
-        for index, item in enumerate(items):
-            _progress(15 + int(60 * index / len(items)),
-                      f"Finding substitutes… {index + 1} of {len(items)}")
-            match = matcher.find(item.kind, item.name, item.folder)
-            chosen = self._first_usable(locator, item.kind, match.candidates)
-            if chosen:
-                item.new_name, item.new_folder, item.note = chosen
-            elif match.candidates:
-                item.note = "Every suitable substitute is missing its 3D shape file"
-                result.left.append(item)
-            else:
-                item.note = match.reason
-                result.left.append(item)
+        self._match(items, result, _progress, lhb_preference, freight_preference, near_matches)
 
         edits: dict[Path, list[StockEdit]] = {}
         for item in items:
@@ -109,6 +102,55 @@ class AutoFixer:
         _progress(100, "Done")
         return result
 
+    def suggest(self, missing: list[tuple[str, str, str]],
+                progress: ProgressCallback | None = None,
+                lhb_preference: str = "", freight_preference: str = "",
+                near_matches: bool = False) -> AutoFixResult:
+        """Find substitutes for one consist's missing units without writing
+        anything: `missing` is (kind 'engine'/'wagon', name, folder) per unit.
+        The caller swaps them in itself (the consist editor does, then the
+        user saves). Matched items are in `replaced`, the rest in `left`."""
+        def _progress(pct: int, message: str) -> None:
+            if progress:
+                progress(pct, message)
+
+        items: dict[tuple[str, str, str], AutoFixItem] = {}
+        for kind, name, folder in missing:
+            key = (kind, name.casefold(), folder.casefold())
+            items.setdefault(key, AutoFixItem(kind, name, folder)).units += 1
+        result = AutoFixResult()
+        ordered = sorted(items.values(), key=lambda i: (i.kind, i.name.casefold()))
+        if ordered:
+            self._match(ordered, result, _progress, lhb_preference, freight_preference,
+                        near_matches)
+            result.replaced = [i for i in ordered if i.fixed]
+        _progress(100, "Done")
+        return result
+
+    def _match(self, items: list[AutoFixItem], result: AutoFixResult, _progress,
+               lhb_preference: str, freight_preference: str, near_matches: bool) -> None:
+        """Pick a substitute for each item (sets new_name / new_folder / note);
+        items with none go to result.left."""
+        _progress(5, "Reading your trainset…")
+        self._fs.invalidate_cache()       # include stock installed just now
+        matcher = StockMatcher(self._fs.list_all_engines(), self._fs.list_all_wagons(),
+                               lhb_preference, freight_preference, near_matches)
+        locator = ShapeLocator(self._fs)
+
+        for index, item in enumerate(items):
+            _progress(15 + int(60 * index / len(items)),
+                      f"Finding substitutes… {index + 1} of {len(items)}")
+            match = matcher.find(item.kind, item.name, item.folder)
+            chosen = self._first_usable(locator, item.kind, match.candidates)
+            if chosen:
+                item.new_name, item.new_folder, item.note = chosen
+            elif match.candidates:
+                item.note = "Every suitable substitute is missing its 3D shape file"
+                result.left.append(item)
+            else:
+                item.note = match.reason
+                result.left.append(item)
+
     def _collect(self, report: DependencyReport, errors: list[str]) -> list[AutoFixItem]:
         """The report's missing stock, one entry per distinct engine / wagon."""
         items: dict[tuple[str, str, str], AutoFixItem] = {}
@@ -135,14 +177,38 @@ class AutoFixer:
         self._fs.invalidate_cache()
         return lhb_makers(self._fs.list_all_wagons())
 
+    def available_freight_makers(self) -> list[FreightMaker]:
+        """Whose freight wagons are installed, most wagons first. Scans TRAINSET
+        afresh."""
+        self._fs.invalidate_cache()
+        return freight_makers(self._fs.list_all_wagons())
+
     @staticmethod
-    def has_missing_lhb(report: DependencyReport) -> bool:
-        """Whether any missing wagon is an LHB coach, so a maker choice matters."""
-        for missing in report.missing:
-            if missing["type"] != "missing_wagon":
-                continue
-            sig = signature("wagon", missing["stock_name"], missing["stock_folder"])
+    def report_stock(report: DependencyReport) -> list[tuple[str, str, str]]:
+        """(kind, name, folder) of every missing engine / wagon in a report."""
+        return [(m["type"].removeprefix("missing_"), m["stock_name"], m["stock_folder"])
+                for m in report.missing if m["type"] in ("missing_engine", "missing_wagon")]
+
+    @staticmethod
+    def has_missing_lhb(stock: DependencyReport | list[tuple[str, str, str]]) -> bool:
+        """Whether any missing wagon is an LHB coach, so a maker choice matters.
+        Takes a report or a list of (kind, name, folder)."""
+        if isinstance(stock, DependencyReport):
+            stock = AutoFixer.report_stock(stock)
+        for kind, name, folder in stock:
+            sig = signature(kind, name, folder) if kind == "wagon" else None
             if sig and sig.category == "coach" and sig.key[0] == "LHB":
+                return True
+        return False
+
+    @staticmethod
+    def has_missing_freight(stock: DependencyReport | list[tuple[str, str, str]]) -> bool:
+        """Whether any missing wagon is a freight / container wagon."""
+        if isinstance(stock, DependencyReport):
+            stock = AutoFixer.report_stock(stock)
+        for kind, name, folder in stock:
+            sig = signature(kind, name, folder) if kind == "wagon" else None
+            if sig and sig.category in ("freight", "container"):
                 return True
         return False
 

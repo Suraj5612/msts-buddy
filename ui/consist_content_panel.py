@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QPushButton, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 from ui import theme
@@ -41,6 +43,7 @@ class ConsistContentPanel(QWidget):
         self.setFixedWidth(width)
         self._exists: Callable[[StockEntry], bool] = lambda _e: True
         self._length: Callable[[StockEntry], float | None] = lambda _e: None
+        self._stock_file: Callable[[StockEntry], Path | None] = lambda _e: None
         self._editable = False
 
         col = QVBoxLayout(self)
@@ -93,6 +96,8 @@ class ConsistContentPanel(QWidget):
         self._down_btn.clicked.connect(lambda: self._move(1))
         self._remove_btn.clicked.connect(self._remove)
         self._flip_btn.clicked.connect(self._flip)
+        self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._list.customContextMenuRequested.connect(self._on_list_menu)
         self._update_buttons()
 
     # ── public API ───────────────────────────────────────────────────────
@@ -102,11 +107,53 @@ class ConsistContentPanel(QWidget):
         """The underlying list — the consist strip binds to it."""
         return self._list
 
+    def show_unit_menu(self, row: int, global_pos: QPoint) -> None:
+        """Select unit `row` and pop up Flip / Move Left / Move Right / Delete
+        for it. The consist strip's right-click is wired here by the pages."""
+        if not 0 <= row < self._list.count():
+            return
+        self._list.setCurrentRow(row)
+        entry = self.current_entry()
+        count = self._list.count()
+        edit = self._editable
+        menu = QMenu(self)
+        flip = menu.addAction("Unflip" if entry.flip else "Flip", self._flip)
+        flip.setEnabled(edit and entry.kind == "Wagon")
+        menu.addSeparator()
+        menu.addAction("Move Left", lambda: self._move(-1)).setEnabled(edit and row > 0)
+        menu.addAction("Move Right", lambda: self._move(1)).setEnabled(edit and row < count - 1)
+        menu.addSeparator()
+        menu.addAction("Delete", self._remove).setEnabled(edit)
+        menu.addSeparator()
+        path = self._stock_file(entry)
+        ext = ".eng" if entry.kind == "Engine" else ".wag"
+        if path is not None:
+            menu.addAction(f"Open {ext} in Notepad", lambda: self._open_in_notepad(path))
+        else:
+            menu.addAction(f"Open {ext} in Notepad (file not found)").setEnabled(False)
+        menu.exec(global_pos)
+
+    @staticmethod
+    def _open_in_notepad(path: Path) -> None:
+        try:
+            subprocess.Popen(["notepad.exe", str(path)])
+        except OSError as exc:
+            QMessageBox.warning(None, "Open in Notepad", f"Could not open Notepad:\n{exc}")
+
+    def _on_list_menu(self, pos) -> None:
+        item = self._list.itemAt(pos)
+        if item is not None:
+            self.show_unit_menu(self._list.row(item), self._list.viewport().mapToGlobal(pos))
+
     def set_title(self, text: str) -> None:
         self._title.setText(text)
 
     def set_exists_fn(self, fn: Callable[[StockEntry], bool]) -> None:
         self._exists = fn
+
+    def set_file_fn(self, fn: Callable[[StockEntry], Path | None]) -> None:
+        """Where a unit's .eng / .wag file is (None when missing) — for "Open in Notepad"."""
+        self._stock_file = fn
 
     def set_length_fn(self, fn: Callable[[StockEntry], float | None]) -> None:
         """How long one unit is in metres (None when unknown)."""

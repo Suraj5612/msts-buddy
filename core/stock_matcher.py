@@ -29,7 +29,13 @@ the next one if a file turns out to be unusable:
 4. For a BOXN-HS wagon with none installed, a plain BOXN with the same cargo.
 
 LHB coaches come from the maker the user picks (VG or BGPro) when it has a
-match, otherwise from the other.
+match, otherwise from the other. Freight wagons likewise come first from the
+freight maker the user picks (BGPro, JJJPro ...), if any, when it has a
+compatible wagon; otherwise the best compatible wagon from any maker is used.
+
+With near matches allowed, a freight wagon with no exact match may also get
+(in this order) the same wagon in another load state, the same wagon with
+other or no cargo, or a related wagon type (BOXNHL for BOXN ...).
 """
 from __future__ import annotations
 import re
@@ -222,6 +228,20 @@ _FREIGHT_TYPE = re.compile(
     r"(?<= )(BOXN HL|BOXNHL|BOXN HS|BOXNHS|BOXN|BCNHL|BCNA HS|BCNAHS|BCNA|BCN|BRNA|BRN|"
     r"BLCA|BLCB|BTPN|BTFLN|BOBRN|BOBYN|BOST|BCCW|BCFC)(?=\d* )")
 _LOADED = {"LD", "LOADED", "LOAD", "FULL"}
+
+# Freight wagon types close enough to stand in for one another when nothing of
+# the same type is installed (near matches only). Tankers and specialist
+# wagons (BTPN, BTFLN, BOST, BCCW, BCFC) have no relatives.
+_RELATED_FREIGHT = [
+    ("BOXN", "BOXNHL", "BOXNHS"),            # open wagons
+    ("BCNA", "BCN", "BCNAHS", "BCNHL"),      # covered wagons
+    ("BRN", "BRNA"),                         # flat wagons
+    ("BOBRN", "BOBYN"),                      # hoppers
+    ("BLCA", "BLCB"),                        # container flats
+]
+
+# Every near-match note starts with this, so the UI can tell them apart.
+NEAR_MATCH = "Near match: "
 _EMPTY = {"MT", "EMPTY"}
 
 
@@ -433,13 +453,54 @@ def lhb_makers(wagons: list[Stock]) -> list[LhbMaker]:
     return sorted(makers, key=lambda m: (-m.coaches, -m.types, m.label.casefold()))
 
 
+@dataclass
+class FreightMaker:
+    key: str               # e.g. "jjjpro"
+    label: str             # e.g. "JJJPro"
+    wagons: int            # freight wagons installed
+    types: int             # wagon types covered (BOXN, BCNA, BTPN ...)
+
+
+# A freight maker is offered only if it builds this many wagon types.
+MIN_FREIGHT_TYPES = 2
+
+
+def freight_makers(wagons: list[Stock]) -> list[FreightMaker]:
+    """The makers whose freight wagons are installed, covering at least
+    MIN_FREIGHT_TYPES wagon types, most wagons first."""
+    found: dict[str, dict] = {}
+    for name, folder in wagons:
+        sig = signature("wagon", name, folder)
+        if sig is None or sig.category != "freight":
+            continue
+        word = _maker_word(name, folder)
+        if not word:
+            continue
+        entry = found.setdefault(word.casefold(), {"label": word, "wagons": 0, "types": set()})
+        entry["wagons"] += 1
+        entry["types"].add(sig.key[0])
+    makers = [FreightMaker(key, e["label"], e["wagons"], len(e["types"]))
+              for key, e in found.items() if len(e["types"]) >= MIN_FREIGHT_TYPES]
+    return sorted(makers, key=lambda m: (-m.wagons, -m.types, m.label.casefold()))
+
+
 class StockMatcher:
     def __init__(self, engines: list[Stock], wagons: list[Stock],
-                 lhb_preference: str = "") -> None:
+                 lhb_preference: str = "", freight_preference: str = "",
+                 near_matches: bool = False) -> None:
         """`lhb_preference` (a maker key from `lhb_makers`, e.g. 'bgpro') picks
         whose LHB coaches stand in for missing ones; other makers are used
-        only when it has no match."""
+        only when it has no match. `freight_preference` (a key from
+        `freight_makers`) does the same for freight and container wagons;
+        '' means the best compatible wagon from any maker.
+
+        `near_matches`: for freight wagons, after the exact matches, also offer
+        (in this order) the same wagon and cargo in another load state, the
+        same wagon with other or no cargo, then a related wagon type
+        (_RELATED_FREIGHT). Their notes start with NEAR_MATCH."""
         self._lhb_preference = lhb_preference
+        self._freight_preference = freight_preference
+        self._near_matches = near_matches
         self._by_name: dict[tuple[str, str], list[Stock]] = {}
         self._by_category: dict[tuple[str, str], list[tuple[Stock, Signature]]] = {}
         for kind, items in (("engine", engines), ("wagon", wagons)):
@@ -501,11 +562,70 @@ class StockMatcher:
         if preferred and wanted and wanted.category == "coach" and wanted.key[0] == "LHB":
             found = self._prefer_lhb_maker(found, wanted, name, folder, preferred)
 
+        # Same for freight: the chosen maker's compatible wagons go first.
+        freight = self._freight_preference
+        if freight and wanted and wanted.category in ("freight", "container"):
+            found = self._prefer_maker(found, freight)
+
+        # Near matches come only after every exact one, tier by tier, so an
+        # exact match whose shape file is missing still falls back sensibly.
+        if self._near_matches and wanted and wanted.category == "freight":
+            for tier in self._near_freight(wanted, name, folder, freight):
+                for stock, note in tier.items():
+                    found.setdefault(stock, note)
+
         if found:
             return Match([Candidate(*stock, note) for stock, note in found.items()])
         if wanted is None:
             return Match([], "Could not tell for certain what kind of stock this is")
         return Match([], f"No suitable {wanted.description} is installed")
+
+    @staticmethod
+    def _prefer_maker(found: dict[Stock, str], maker: str) -> dict[Stock, str]:
+        mine = {s: n for s, n in found.items() if _maker_word(*s).casefold() == maker}
+        return {**mine, **{s: n for s, n in found.items() if s not in mine}}
+
+    def _near_freight(self, wanted: Signature, name: str, folder: str,
+                      maker: str = "") -> list[dict[Stock, str]]:
+        """Near-match tiers for a freight wagon, best tier first. Within a
+        tier the closest wagon wins; the preferred `maker` only breaks ties."""
+        wagon, cargo, load = wanted.key
+        pool = self._by_category.get(("wagon", "freight"), [])
+        cargo_text = " ".join(sorted(cargo)).lower()
+
+        def label(sig: Signature) -> str:
+            return " ".join(filter(None, [sig.key[0], " ".join(sorted(sig.key[1])).lower(),
+                                          sig.key[2]]))
+
+        def ranked(items: list[tuple[Stock, Signature]], note) -> dict[Stock, str]:
+            def order(item: tuple[Stock, Signature]):
+                (other_name, other_folder), sig = item
+                return (len(sig.key[1] ^ cargo),            # closest cargo first
+                        sig.key[2] != load,                  # same load state
+                        bool(load) and sig.key[2] != "",     # then unstated, not opposite
+                        bool(maker) and _maker_word(other_name, other_folder).casefold() != maker,
+                        other_folder.casefold() != folder.casefold(),
+                        -_similarity(name, other_name), other_name.casefold())
+            return {stock: NEAR_MATCH + note(sig) for stock, sig in sorted(items, key=order)}
+
+        tiers = []
+        # 2. Same wagon and cargo, another load state (loaded <-> unstated <-> empty).
+        if load:
+            tiers.append(ranked(
+                [(s, g) for s, g in pool if g.key[0] == wagon and g.key[1] == cargo
+                 and g.key[2] != load],
+                lambda g: f"{label(g)} in place of {wanted.description.removesuffix(' wagon')}"))
+        # 3. Same wagon, other cargo (a plain wagon first).
+        tiers.append(ranked(
+            [(s, g) for s, g in pool if g.key[0] == wagon and g.key[1] != cargo],
+            lambda g: (f"{label(g)} in place of {wagon} {cargo_text}".rstrip()
+                       if cargo else f"{label(g)} in place of plain {wagon}")))
+        # 4. A related wagon type, closest cargo and load first.
+        related = next((group for group in _RELATED_FREIGHT if wagon in group), ())
+        tiers.append(ranked(
+            [(s, g) for s, g in pool if g.key[0] in related and g.key[0] != wagon],
+            lambda g: f"{label(g)} in place of {wanted.description.removesuffix(' wagon')}"))
+        return tiers
 
     # Brake / power cars at the rake ends: a maker that builds one but not the
     # other (BGPro's LHB rakes have EOG cars, no SLR) uses it for both.

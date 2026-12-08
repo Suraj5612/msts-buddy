@@ -42,6 +42,8 @@ class NewConsistPage(QWidget):
         self._file_service = fs
         self._catalog.set_file_service(fs)
         locator = ShapeLocator(fs) if fs else None
+        self._content.set_file_fn(
+            (lambda e: fs.stock_file(e.kind, e.name, e.folder)) if fs else (lambda _e: None))
         self._content.set_length_fn(
             (lambda e: locator.stock_length(e.kind, e.name, e.folder)) if locator
             else (lambda _e: None))
@@ -136,6 +138,7 @@ class NewConsistPage(QWidget):
         # Bottom: the whole consist, side-on and to scale
         self._strip = ConsistStrip()
         self._strip.bind_list(self._content.list_widget)
+        self._strip.unit_menu_requested.connect(self._content.show_unit_menu)
         root.addWidget(self._strip)
 
     # ── Selection → preview / add ────────────────────────────────────────

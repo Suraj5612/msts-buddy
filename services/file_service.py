@@ -448,6 +448,12 @@ class FileService:
         eng = self.trainset_dir / folder / f"{name}.eng"
         return eng.exists()
 
+    def stock_file(self, kind: str, name: str, folder: str) -> Path | None:
+        """The .eng (kind "Engine") or .wag file for a stock entry, or None if missing."""
+        ext = "eng" if kind == "Engine" else "wag"
+        path = self.trainset_dir / folder / f"{name}.{ext}"
+        return path if path.is_file() else None
+
     def wagon_exists(self, name: str, folder: str) -> bool:
         wag = self.trainset_dir / folder / f"{name}.wag"
         return wag.exists()

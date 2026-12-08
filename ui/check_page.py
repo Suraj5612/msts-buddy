@@ -993,15 +993,20 @@ class MissingDependenciesPage(QWidget):
             return
         if self._fix_worker and self._fix_worker.isRunning():
             return
-        if not AutoFixer.has_missing_lhb(self._report):
-            self._confirm_auto_fix(count, None)
+        need_lhb = AutoFixer.has_missing_lhb(self._report)
+        need_freight = AutoFixer.has_missing_freight(self._report)
+        if not need_lhb and not need_freight:
+            self._confirm_auto_fix(count, (None, None))
             return
-        # Find out whose LHB coaches are installed before asking which to use.
+        # Find out whose LHB coaches / freight wagons are installed before
+        # asking which to use.
         fixer = self._auto_fixer
         self._back_btn.setEnabled(False)
         self._auto_fix_btn.setEnabled(False)
-        self._overlay.start("Checking which LHB coaches are in your trainset…")
-        self._fix_worker = Worker(lambda progress=None: fixer.available_lhb_makers())
+        self._overlay.start("Checking which coaches and wagons are in your trainset…")
+        self._fix_worker = Worker(lambda progress=None: (
+            fixer.available_lhb_makers() if need_lhb else None,
+            fixer.available_freight_makers() if need_freight else None))
         self._fix_worker.succeeded.connect(lambda makers: self._on_lhb_scanned(count, makers))
         self._fix_worker.error.connect(self._on_lhb_scan_error)
         self._fix_worker.start()
@@ -1020,22 +1025,34 @@ class MissingDependenciesPage(QWidget):
         self._confirm_auto_fix(count, makers)
 
     def _confirm_auto_fix(self, count: int, makers) -> None:
-        """Ask, then run Auto Fix. `makers` is None when no LHB coach is missing."""
+        """Ask, then run Auto Fix. `makers` is (LHB makers, freight makers);
+        each is None when no stock of that kind is missing."""
+        lhb_makers, freight_makers = makers
         settings = SettingsService.instance()
         dialog = AutoFixConfirmDialog(
-            count, makers, settings.get("auto_fix_lhb_maker", ""), parent=self)
+            count, lhb_makers, settings.get("auto_fix_lhb_maker", ""), parent=self,
+            freight_makers=freight_makers,
+            freight_default=settings.get("auto_fix_freight_maker", ""),
+            near_default=settings.get("auto_fix_near_matches", True))
         if dialog.exec() != AutoFixConfirmDialog.DialogCode.Accepted:
             return
         lhb_preference = dialog.lhb_preference
         if lhb_preference:
             settings.set("auto_fix_lhb_maker", lhb_preference)
+        freight_preference = dialog.freight_preference
+        near_matches = dialog.near_matches if freight_makers is not None else False
+        if freight_makers is not None:
+            settings.set("auto_fix_near_matches", near_matches)
+        if freight_makers:
+            settings.set("auto_fix_freight_maker", freight_preference)
 
         report = self._report
         fixer = self._auto_fixer
         self._back_btn.setEnabled(False)
         self._auto_fix_btn.setEnabled(False)
         self._overlay.start("Fixing consists, please wait…")
-        self._fix_worker = Worker(lambda progress=None: fixer.fix(report, progress, lhb_preference))
+        self._fix_worker = Worker(lambda progress=None: fixer.fix(
+            report, progress, lhb_preference, freight_preference, near_matches))
         self._fix_worker.progress.connect(self._on_auto_fix_progress)
         self._fix_worker.succeeded.connect(self._on_auto_fix_done)
         self._fix_worker.error.connect(self._on_auto_fix_error)

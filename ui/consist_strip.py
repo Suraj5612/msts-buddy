@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QListWidget, QScrollArea, QWidget
 
@@ -40,6 +40,7 @@ class _Unit:
 
 class _Canvas(QWidget):
     unit_clicked = Signal(int)
+    unit_menu_requested = Signal(int, QPoint)    # index, global position
 
     def __init__(self) -> None:
         super().__init__()
@@ -110,12 +111,22 @@ class _Canvas(QWidget):
                        fm.elidedText(u.name, Qt.TextElideMode.ElideMiddle, u.w))
         p.end()
 
-    def mousePressEvent(self, e: QMouseEvent) -> None:  # noqa: N802
-        x = e.position().x() / self.scale
+    def _unit_at(self, x: float) -> int:
+        x /= self.scale
         for i, u in enumerate(self.units):
             if u.x - _GAP / 2 <= x <= u.x + u.w + _GAP / 2:
-                self.unit_clicked.emit(i)
-                return
+                return i
+        return -1
+
+    def mousePressEvent(self, e: QMouseEvent) -> None:  # noqa: N802
+        i = self._unit_at(e.position().x())
+        if i >= 0:
+            self.unit_clicked.emit(i)
+
+    def contextMenuEvent(self, e) -> None:  # noqa: N802
+        i = self._unit_at(e.pos().x())
+        if i >= 0:
+            self.unit_menu_requested.emit(i, e.globalPos())
 
 
 class ConsistStrip(QScrollArea):
@@ -124,9 +135,11 @@ class ConsistStrip(QScrollArea):
 
     `set_units([(kind, name, folder, flip), ...])` (re)builds it; each distinct
     stock is rendered once on the shared pool and every unit appears as soon as
-    its picture is ready. Clicking a unit emits `unit_clicked(index)`."""
+    its picture is ready. Clicking a unit emits `unit_clicked(index)`;
+    right-clicking one emits `unit_menu_requested(index, global_pos)`."""
 
     unit_clicked = Signal(int)
+    unit_menu_requested = Signal(int, QPoint)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -135,6 +148,7 @@ class ConsistStrip(QScrollArea):
         self._pix: dict[tuple, QPixmap | None] = {}     # None = failed
         self._canvas = _Canvas()
         self._canvas.unit_clicked.connect(self.unit_clicked)
+        self._canvas.unit_menu_requested.connect(self.unit_menu_requested)
         self.setWidget(self._canvas)
         self.setWidgetResizable(False)
         self.setFrameShape(QFrame.Shape.NoFrame)

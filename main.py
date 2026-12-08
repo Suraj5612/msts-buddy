@@ -16,6 +16,9 @@ from ui.splash_screen import SplashScreen
 from ui.license_dialog import LicenseDialog, RevocationCheck
 from ui.theme import STYLESHEET
 from services.license_service import LicenseService
+from services.changelog_service import pending_whats_new
+from services.update_service import updates_enabled
+from ui.update_dialogs import UpdateCheck, WhatsNewDialog
 
 
 def main() -> None:
@@ -57,6 +60,14 @@ def main() -> None:
         # Navigate to settings on first run
         if not configured:
             window._navigate("settings")  # noqa: SLF001
+
+        # First launch after an update: what was added and fixed.
+        releases = pending_whats_new(__version__, SettingsService.instance())
+        if releases:
+            WhatsNewDialog(releases, window).exec()
+        # Then look for a newer version (installed app only; silent offline).
+        if updates_enabled():
+            UpdateCheck(window)
 
     splash.finished.connect(_show_main_window)
     splash.finish()
