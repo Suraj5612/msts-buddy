@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QStackedWidget,
+    QApplication, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QStackedWidget,
     QStatusBar, QWidget,
 )
 
@@ -11,6 +11,7 @@ from services.logger_service import LoggerService
 from services.file_service import FileService
 from services.backup_service import BackupService
 from services.app_paths import app_root
+from services.elevation import is_admin, msts_folder_writable, relaunch_as_admin
 from version import __version__
 from core.activity_installer import ActivityInstaller
 from core.activity_checker import ActivityChecker
@@ -240,6 +241,39 @@ class MainWindow(QMainWindow):
     def _on_settings_saved(self) -> None:
         self._rebuild_services()
         self._refresh_all()
+        self.check_write_access()
+
+    def check_write_access(self) -> None:
+        """MSTS under C:\\Program Files (x86) can only be written by a program
+        running as administrator: saving consists, installing activities and
+        fixing stock would all fail with "Permission denied". Offer to restart
+        elevated before the user runs into that."""
+        if not self._settings.is_configured() or is_admin():
+            return
+        root = self._settings.get_msts_root()
+        if msts_folder_writable(root):
+            return
+        self._logger.warning(f"No write access to the MSTS folder: {root}")
+        answer = QMessageBox.warning(
+            self,
+            "Administrator rights needed",
+            "Windows does not allow this app to change files in your MSTS folder:\n\n"
+            f"{root}\n\n"
+            "This happens when MSTS is installed under C:\\Program Files (x86). "
+            "Saving or creating consists, installing activities and fixing stock "
+            "will fail with \"Permission denied\" until the app runs as administrator.\n\n"
+            "Restart the app as administrator now?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self._show_status("MSTS folder is read-only: run the app as administrator to save changes.")
+            return
+        if relaunch_as_admin():
+            QApplication.quit()
+        else:
+            self._show_status("Could not restart as administrator. Right-click the app and choose "
+                              "\"Run as administrator\".")
 
     def _show_status(self, message: str) -> None:
         self._status_lbl.setText(message)
