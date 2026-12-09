@@ -60,6 +60,9 @@ def main() -> None:
         # Navigate to settings on first run
         if not configured:
             window._navigate("settings")  # noqa: SLF001
+        else:
+            # MSTS under Program Files needs admin rights to write to.
+            window.check_write_access()
 
         # First launch after an update: what was added and fixed.
         releases = pending_whats_new(__version__, SettingsService.instance())

@@ -7,6 +7,15 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
+## 1.6
+
+### Added
+- **Auto Builder for freight consists** – in New Consist, click ⚡ Auto Builder and pick the traction (electric or diesel), loco type, number of locos, brake vans (one at the end, or one behind the loco too), wagon type, loaded or empty, and either a number of wagons or a maximum train length in metres. The consist is built from the stock you have installed and opened for you to check before saving.
+- **Bulk freight consists** – make many freight consists at once: give a count and a name prefix, and each gets its own number (FRT_BOXN_01, FRT_BOXN_02 …) with randomly chosen locos and wagons from your choices. Loco type, number of brake vans and wagon type can also be set to Random, so every consist in the set is different.
+
+### Fixed
+- **"Permission denied" when MSTS is installed in C:\Program Files (x86)** – Windows only lets programs running as administrator change files there, so saving or creating consists failed. The tool now notices this when it starts (and when you save Settings) and offers to restart itself as administrator.
+
 ## 1.5 - 2026-12-08
 
 ### Added

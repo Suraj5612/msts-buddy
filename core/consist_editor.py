@@ -129,6 +129,28 @@ class ConsistEditor:
         self._log.info(f"ConsistEdit: created {con_path.name} ({len(entries)} items)")
         return ConsistEditResult(success=True, message=f"Created {con_path.name}", updated=self.load(con_path))
 
+    def create_many(self, consists: list[tuple[str, list[StockEntry]]],
+                    progress=None) -> tuple[list[Path], list[str]]:
+        """Write several new consists (name, entries), the name doubling as the
+        display name. Returns (created files, error messages)."""
+        created: list[Path] = []
+        errors: list[str] = []
+        for index, (name, entries) in enumerate(consists, 1):
+            if progress:
+                progress(int(index * 100 / max(1, len(consists))),
+                         f"Creating {index} of {len(consists)}: {name}")
+            try:
+                created.append(self._fs.create_consist_file(name, name, entries))
+            except (OSError, ValueError) as e:
+                errors.append(f"{name}: {e}")
+        if created:
+            self._fs.invalidate_cache()
+        self._log.info(f"ConsistEdit: bulk-created {len(created)} consists"
+                       + (f", {len(errors)} failed" if errors else ""))
+        for error in errors:
+            self._log.warning(f"ConsistEdit: bulk create failed for {error}")
+        return created, errors
+
     def save(self, con_path: Path, entries: list[StockEntry]) -> ConsistEditResult:
         if not entries:
             return ConsistEditResult(success=False, message="A consist must have at least one item")
