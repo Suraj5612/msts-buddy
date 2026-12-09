@@ -7,6 +7,14 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
+## 1.7
+
+### Added
+- **Auto Builder for passenger trains** – in New Consist, click ⚡ Auto Builder, choose Passenger and type a train number (e.g. 17015). Pick the loco by traction (electric or diesel), loco type (WAP7, WDP4D, WAG9 …) and shed, or leave any of them on Random, and choose whose LHB coaches to use. The tool looks up the train's real coach positions online and builds the rake in that order, with the SLR or EOG behind the loco turned to face it. Coaches with that train's boards are used first, including those made for its return train (17015 / 17016); the rest are generic coaches. BGPro has no 3AC economy, chair car or SLR coaches, so AC 3 tier, general and EOG coaches take their place. Needs an internet connection.
+
+### Fixed
+- The Auto Builder no longer fills in your previous choices (train number, loco, name prefix …) each time it opens; it always starts fresh.
+
 ## 1.6
 
 ### Added

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from PySide6.QtGui import QRegularExpressionValidator
+from PySide6.QtCore import QRegularExpression
 from PySide6.QtWidgets import (
     QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QSpinBox,
@@ -11,6 +13,7 @@ from core.freight_builder import (
     RANDOM_BRAKE_VANS, TRACTION_ANY,
     FreightCatalog, FreightSpec, bulk_names,
 )
+from core.passenger_builder import RANDOM as P_RANDOM, PassengerCatalog, PassengerSpec
 from ui import theme
 from ui.widgets import SectionTitle
 
@@ -28,18 +31,22 @@ def _select(combo: QComboBox, data) -> None:
 
 
 class AutoBuilderDialog(QDialog):
-    """Asks how to build freight consists: one to review in the New Consist
-    page, or many written straight to TRAINS\\CONSISTS with a name prefix and
-    a number. `defaults` holds the last choices (saved in settings);
-    `taken` the lower-case names of existing consists."""
+    """Asks how to build consists.
 
-    def __init__(self, catalog: FreightCatalog, defaults: dict, taken: set[str],
-                 parent: QWidget | None = None) -> None:
+    Freight: one to review in the New Consist page, or many written straight
+    to TRAINS\\CONSISTS with a name prefix and a number.
+    Passenger: a real train, by number; its coach positions are looked up
+    online when the consist is generated. `defaults` holds the last choices
+    (saved in settings); `taken` the lower-case names of existing consists."""
+
+    def __init__(self, catalog: FreightCatalog, passenger: PassengerCatalog, defaults: dict,
+                 taken: set[str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Auto Builder")
         self.setModal(True)
         self.setMinimumWidth(560)
         self._catalog = catalog
+        self._passenger = passenger
         self._taken = taken
         d = defaults or {}
 
@@ -49,8 +56,24 @@ class AutoBuilderDialog(QDialog):
         layout.addWidget(SectionTitle(
             "Auto Builder", "Make consists automatically from the stock installed in your trainset"))
 
+        type_row = QHBoxLayout()
+        type_row.addWidget(QLabel("Consist type:"))
+        self._freight = QRadioButton("Freight")
+        self._passenger_btn = QRadioButton("Passenger")
+        self._type_group = QButtonGroup(self)
+        for button in (self._freight, self._passenger_btn):
+            self._type_group.addButton(button)
+            type_row.addWidget(button)
+        type_row.addStretch()
+        (self._passenger_btn if d.get("type") == "passenger" else self._freight).setChecked(True)
+        layout.addLayout(type_row)
+
+        self._build_passenger_box(layout, d)
+
         # What to build
-        top = QHBoxLayout()
+        self._mode_row = QWidget()
+        top = QHBoxLayout(self._mode_row)
+        top.setContentsMargins(0, 0, 0, 0)
         self._single = QRadioButton("One consist (review it before saving)")
         self._bulk = QRadioButton("Bulk: many consists at once")
         self._mode_group = QButtonGroup(self)
@@ -59,10 +82,10 @@ class AutoBuilderDialog(QDialog):
             top.addWidget(button)
         top.addStretch()
         (self._bulk if d.get("mode") == "bulk" else self._single).setChecked(True)
-        layout.addLayout(top)
+        layout.addWidget(self._mode_row)
 
         # Locomotives
-        loco_box = QGroupBox("Locomotive")
+        self._loco_box = loco_box = QGroupBox("Locomotive")
         loco_form = QFormLayout(loco_box)
         self._traction = QComboBox()
         for label, traction in (("Any", TRACTION_ANY), ("Electric", ELECTRIC), ("Diesel", DIESEL)):
@@ -80,7 +103,7 @@ class AutoBuilderDialog(QDialog):
         layout.addWidget(loco_box)
 
         # Brake vans
-        van_box = QGroupBox("Brake van (caboose)")
+        self._van_box = van_box = QGroupBox("Brake van (caboose)")
         van_form = QFormLayout(van_box)
         self._van_count = QComboBox()
         self._van_count.addItem("None", 0)
@@ -102,7 +125,7 @@ class AutoBuilderDialog(QDialog):
         layout.addWidget(van_box)
 
         # Wagons
-        wagon_box = QGroupBox("Wagons")
+        self._wagon_box = wagon_box = QGroupBox("Wagons")
         wagon_form = QFormLayout(wagon_box)
         self._wagon_type = QComboBox()
         for wagon_type, wagons in sorted(catalog.wagons.items()):
@@ -187,6 +210,9 @@ class AutoBuilderDialog(QDialog):
         self._size_group.buttonToggled.connect(self._update)
         self._bulk_count.valueChanged.connect(self._update)
         self._prefix.textChanged.connect(self._update)
+        self._type_group.buttonToggled.connect(self._update)
+        self._train.textChanged.connect(self._update)
+        self._shed.currentIndexChanged.connect(self._fill_passenger_locos)
 
         self._sync_random_items()
         if catalog.brake_vans:
@@ -199,6 +225,111 @@ class AutoBuilderDialog(QDialog):
         self._fill_wagons()
         _select(self._wagon, d.get("wagon", RANDOM))
         self._update()
+
+    # ── passenger ────────────────────────────────────────────────────────
+
+    def _build_passenger_box(self, layout: QVBoxLayout, d: dict) -> None:
+        self._passenger_box = QGroupBox("Passenger train")
+        form = QFormLayout(self._passenger_box)
+        self._train = QLineEdit(d.get("train_number", ""))
+        self._train.setPlaceholderText("e.g. 17015")
+        self._train.setMaxLength(5)
+        self._train.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,5}"), self))
+        self._p_traction = QComboBox()
+        for label, traction in (("Any", TRACTION_ANY), ("Electric", ELECTRIC), ("Diesel", DIESEL)):
+            count = len(self._passenger.loco_classes(traction))
+            self._p_traction.addItem(f"{label}   ({count} loco types)", traction)
+        self._p_class = QComboBox()
+        self._shed = QComboBox()
+        self._p_loco = QComboBox()
+        self._maker = QComboBox()
+        for maker in self._passenger.makers:
+            self._maker.addItem(f"{maker.label}   ({maker.coaches} LHB coaches)", maker.key)
+        form.addRow("Train number:", self._train)
+        form.addRow("Traction:", self._p_traction)
+        form.addRow("Loco type:", self._p_class)
+        form.addRow("Loco shed:", self._shed)
+        form.addRow("Loco:", self._p_loco)
+        form.addRow("LHB coaches:", self._maker)
+        hint = QLabel(
+            "The coach positions are looked up on etrain.info when you click Generate "
+            "(internet needed). Coaches with this train's boards are used first, also "
+            "those made for its return train (17015 / 17016); the rest are generic "
+            "coaches of the maker chosen above.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{theme.TEXT_MUTED};")
+        form.addRow("", hint)
+        layout.addWidget(self._passenger_box)
+        # Each step refills the next: traction -> loco type -> shed -> loco.
+        _select(self._p_traction, d.get("passenger_traction", TRACTION_ANY))
+        self._fill_passenger_classes()
+        _select(self._p_class, d.get("passenger_class", P_RANDOM))
+        self._fill_sheds()
+        _select(self._shed, d.get("shed", P_RANDOM))
+        self._fill_passenger_locos()
+        _select(self._p_loco, d.get("passenger_loco", P_RANDOM))
+        _select(self._maker, d.get("maker"))
+        self._p_traction.currentIndexChanged.connect(self._fill_passenger_classes)
+        self._p_class.currentIndexChanged.connect(self._fill_sheds)
+
+    def _p_filters(self) -> tuple[str, str]:
+        return (self._p_traction.currentData() or TRACTION_ANY,
+                self._p_class.currentData() or P_RANDOM)
+
+    def _fill_passenger_classes(self, *_args) -> None:
+        current = self._p_class.currentData()
+        self._p_class.blockSignals(True)
+        self._p_class.clear()
+        self._p_class.addItem("Random (a passenger loco type)", P_RANDOM)
+        for loco_class, count in self._passenger.loco_classes(self._p_traction.currentData()
+                                                              or TRACTION_ANY):
+            self._p_class.addItem(f"{loco_class}   ({count} installed)", loco_class)
+        if current is not None:
+            _select(self._p_class, current)
+        self._p_class.blockSignals(False)
+        self._fill_sheds()
+
+    def _fill_sheds(self, *_args) -> None:
+        current = self._shed.currentData()
+        traction, loco_class = self._p_filters()
+        self._shed.blockSignals(True)
+        self._shed.clear()
+        self._shed.addItem(f"Any   ({len(self._passenger.locos_of(traction, loco_class))} locos)",
+                           P_RANDOM)
+        for shed, count in self._passenger.sheds(traction, loco_class):
+            self._shed.addItem(f"{shed}   ({count} installed)", shed)
+        if current is not None:
+            _select(self._shed, current)
+        self._shed.blockSignals(False)
+        self._fill_passenger_locos()
+
+    def _fill_passenger_locos(self, *_args) -> None:
+        current = self._p_loco.currentData()
+        self._p_loco.clear()
+        self._p_loco.addItem("Random", P_RANDOM)
+        traction, loco_class = self._p_filters()
+        for loco in self._passenger.locos_of(traction, loco_class,
+                                             self._shed.currentData() or P_RANDOM):
+            self._p_loco.addItem(f"{loco.stock[0]}   ({loco.loco_class}, {loco.stock[1]})", loco.key)
+        if current is not None:
+            _select(self._p_loco, current)
+        if hasattr(self, "_ok"):
+            self._update()
+
+    @property
+    def is_passenger(self) -> bool:
+        return self._passenger_btn.isChecked()
+
+    def passenger_spec(self) -> PassengerSpec:
+        traction, loco_class = self._p_filters()
+        return PassengerSpec(
+            train_number=self._train.text().strip(),
+            traction=traction,
+            loco_class=loco_class,
+            shed=self._shed.currentData() or P_RANDOM,
+            loco=self._p_loco.currentData() or P_RANDOM,
+            maker=self._maker.currentData() or "",
+        )
 
     # ── combos ───────────────────────────────────────────────────────────
 
@@ -263,7 +394,11 @@ class AutoBuilderDialog(QDialog):
     def _update(self, *_args) -> None:
         if not hasattr(self, "_ok"):
             return
-        bulk = self._bulk.isChecked()
+        passenger = self.is_passenger
+        bulk = self._bulk.isChecked() and not passenger
+        self._passenger_box.setVisible(passenger)
+        for widget in (self._mode_row, self._loco_box, self._van_box, self._wagon_box):
+            widget.setVisible(not passenger)
         self._bulk_box.setVisible(bulk)
         self._count.setEnabled(self._by_count.isChecked())
         self._length.setEnabled(self._by_length.isChecked())
@@ -280,6 +415,16 @@ class AutoBuilderDialog(QDialog):
         self.adjustSize()
 
     def _problem(self) -> str:
+        if self.is_passenger:
+            if not self._passenger.locos:
+                return "No locomotive with a recognisable class (WAP7, WDP4D …) is installed."
+            if self._p_loco.count() <= 1:
+                return "No locomotive matches the traction, loco type and shed chosen."
+            if not self._passenger.makers:
+                return "No set of LHB coaches (VG, BGPro …) is installed."
+            if len(self._train.text().strip()) != 5:
+                return "Enter the 5-digit train number."
+            return ""
         if not self._catalog.locos:
             return "No locomotive with a recognisable class (WAG9, WDG4 …) is installed."
         if self._loco_class.count() == 0:
@@ -303,7 +448,7 @@ class AutoBuilderDialog(QDialog):
 
     @property
     def is_bulk(self) -> bool:
-        return self._bulk.isChecked()
+        return self._bulk.isChecked() and not self.is_passenger
 
     def names(self) -> list[str]:
         return bulk_names(self._prefix.text() or "FRT", self._bulk_count.value(), self._taken)
@@ -323,23 +468,3 @@ class AutoBuilderDialog(QDialog):
             wagon_count=None if by_length else self._count.value(),
             max_length_m=self._length.value() if by_length else None,
         )
-
-    def choices(self) -> dict:
-        """What to remember for next time."""
-        return {
-            "mode": "bulk" if self.is_bulk else "single",
-            "traction": self._traction.currentData(),
-            "loco_class": self._loco_class.currentData(),
-            "loco": self._loco.currentData(),
-            "loco_count": self._loco_count.value(),
-            "brake_vans": self._van_count.currentData(),
-            "brake_van": self._van.currentData(),
-            "wagon_type": self._wagon_type.currentData(),
-            "load": self._load.currentData(),
-            "wagon": self._wagon.currentData(),
-            "wagon_count": self._count.value(),
-            "max_length_m": self._length.value(),
-            "by_length": self._by_length.isChecked(),
-            "bulk_count": self._bulk_count.value(),
-            "prefix": self._prefix.text().strip(),
-        }
