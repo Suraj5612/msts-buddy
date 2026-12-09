@@ -53,6 +53,10 @@ class SettingsService:
         self._data[key] = value
         self._save()
 
+    def remove(self, key: str) -> None:
+        if self._data.pop(key, None) is not None:
+            self._save()
+
     def get_msts_root(self) -> str:
         return self._data.get("msts_root", "")
 

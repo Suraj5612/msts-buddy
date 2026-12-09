@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
@@ -18,6 +20,8 @@ from ui.stock_catalog_panel import StockCatalogPanel, section_label
 from ui.consist_editor_page import COL_CATALOG, COL_CONTENT
 from core.consist_editor import ConsistEditor
 from core.freight_builder import BuildError, FreightBuilder, FreightCatalog
+from core.passenger_builder import PassengerBuilder, PassengerCatalog
+from services.etrain_service import ETrainService
 from models.consist import StockEntry
 
 
@@ -40,6 +44,7 @@ class NewConsistPage(QWidget):
         self._dirty = False
         self._locator = None
         self._freight_catalog: FreightCatalog | None = None
+        self._passenger_catalog: PassengerCatalog | None = None
         self._build_ui()
         self._overlay = BusyOverlay(self)
 
@@ -49,6 +54,7 @@ class NewConsistPage(QWidget):
         locator = ShapeLocator(fs) if fs else None
         self._locator = locator
         self._freight_catalog = None       # stock may differ under a new root
+        self._passenger_catalog = None
         self._builder_btn.setEnabled(fs is not None)
         self._content.set_file_fn(
             (lambda e: fs.stock_file(e.kind, e.name, e.folder)) if fs else (lambda _e: None))
@@ -82,7 +88,8 @@ class NewConsistPage(QWidget):
         header_row.addStretch()
         self._builder_btn = QPushButton("⚡ Auto Builder")
         self._builder_btn.setToolTip(
-            "Make freight consists automatically: one to review here, or many at once")
+            "Make consists automatically: a real passenger train by its number, or "
+            "freight consists (one to review here, or many at once)")
         self._builder_btn.setEnabled(False)
         self._builder_btn.clicked.connect(self._open_auto_builder)
         header_row.addWidget(self._builder_btn)
@@ -226,25 +233,34 @@ class NewConsistPage(QWidget):
             return
         fs = self._file_service
         self._set_busy(True, "Looking through your trainset…")
-        self._worker = Worker(lambda progress=None: FreightCatalog.from_stock(
-            fs.list_all_engines(), fs.list_all_wagons()))
+
+        def scan(progress=None):
+            engines, wagons = fs.list_all_engines(), fs.list_all_wagons()
+            return (FreightCatalog.from_stock(engines, wagons),
+                    PassengerCatalog.from_stock(engines, wagons))
+
+        self._worker = Worker(scan)
         self._worker.succeeded.connect(self._on_catalog_ready)
         self._worker.error.connect(self._on_create_error)
         self._worker.start()
 
-    def _on_catalog_ready(self, catalog: FreightCatalog) -> None:
+    def _on_catalog_ready(self, catalogs) -> None:
         self._set_busy(False)
-        self._freight_catalog = catalog
+        self._freight_catalog, self._passenger_catalog = catalogs
         self._show_auto_builder()
 
     def _show_auto_builder(self) -> None:
-        settings = SettingsService.instance()
+        # The dialog always opens with its defaults; earlier versions saved the
+        # last choices here, so drop them.
+        SettingsService.instance().remove("auto_builder")
         taken = self._file_service.get_consist_names_lower()
-        dialog = AutoBuilderDialog(self._freight_catalog, settings.get("auto_builder", {}),
-                                   taken, self)
+        dialog = AutoBuilderDialog(self._freight_catalog, self._passenger_catalog,
+                                   {}, taken, self)
         if dialog.exec() != AutoBuilderDialog.DialogCode.Accepted:
             return
-        settings.set("auto_builder", dialog.choices())
+        if dialog.is_passenger:
+            self._build_passenger(dialog.passenger_spec())
+            return
         spec = dialog.spec()
         locator = self._locator
         builder = FreightBuilder(self._freight_catalog,
@@ -282,6 +298,47 @@ class NewConsistPage(QWidget):
         self._worker.succeeded.connect(self._on_bulk_done)
         self._worker.error.connect(self._on_create_error)
         self._worker.start()
+
+    def _build_passenger(self, spec) -> None:
+        if self._content.count() and not self._confirm_replace_content():
+            return
+        builder = PassengerBuilder(self._passenger_catalog)
+
+        def build(progress=None):
+            service = ETrainService()
+            if progress:
+                progress(10, f"Looking up train {spec.train_number} on etrain.info…")
+            train = service.train(spec.train_number)
+            if progress:
+                progress(50, "Looking up its return train…")
+            return_train = service.return_train(train)
+            if progress:
+                progress(90, "Choosing coaches…")
+            return builder.build(spec, train, return_train), return_train
+
+        self._set_busy(True, f"Building train {spec.train_number}…")
+        self._worker = Worker(build)
+        self._worker.progress.connect(lambda pct, msg: self._overlay.set_progress(pct, msg))
+        self._worker.succeeded.connect(self._on_passenger_built)
+        self._worker.error.connect(self._on_create_error)
+        self._worker.start()
+
+    def _on_passenger_built(self, result) -> None:
+        built, return_train = result
+        self._set_busy(False)
+        self._content.set_entries(built.entries)
+        self._content.select_first()
+        self._dirty = True
+        train = built.train
+        name = f"{train.number} {train.name.title()}".strip()
+        self._name_edit.setText(name)
+        self._display_edit.setText(name)
+        pair = (f" Return train: {return_train.number}." if return_train
+                else " No return train found online, so only its own train boards were looked for.")
+        color = theme.WARNING if built.skipped else theme.SUCCESS
+        text = (f"Generated {name} ({train.origin} → {train.destination}): {built.summary}.{pair} "
+                "Check it, change anything you like, then click Create Consist.")
+        self._status_lbl.setText(f"<span style='color:{color};'>{html.escape(text)}</span>")
 
     def _confirm_replace_content(self) -> bool:
         reply = QMessageBox.question(
