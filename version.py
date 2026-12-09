@@ -5,4 +5,4 @@ matching "## <version>" section to CHANGELOG.md (shown to users as the
 release notes).
 """
 
-__version__ = "1.5"
+__version__ = "1.7"
