@@ -34,6 +34,7 @@ class NewConsistPage(QWidget):
 
     status_message = Signal(str)
     back_requested = Signal()
+    stock_refreshed = Signal()      # disk caches were dropped: other pages are out of date
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -76,6 +77,30 @@ class NewConsistPage(QWidget):
         super().showEvent(event)
         self._catalog.ensure_loaded()     # lazy: scanning a big TRAINSET takes a moment
 
+    # ── Refresh ──────────────────────────────────────────────────────────
+
+    def refresh(self) -> None:
+        """Pick up stock and consists added to the MSTS folder while the app is open."""
+        if not self._file_service:
+            return
+        self._file_service.invalidate_cache()
+        if self._previewer:
+            self._previewer.clear_cache()
+        self.mark_stale()
+        self._content.recheck()
+        self._catalog.ensure_loaded()
+        self.stock_refreshed.emit()
+        self.status_message.emit("Refreshed trainset and consists")
+
+    def mark_stale(self) -> None:
+        """Stock changed on disk: list it again when next shown."""
+        self._freight_catalog = None       # the Auto Builder scans again too
+        self._passenger_catalog = None
+        if self._locator:
+            self._locator.clear_cache()
+        self._strip.forget_pictures()
+        self._catalog.mark_stale()
+
     # ── UI ───────────────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
@@ -93,6 +118,12 @@ class NewConsistPage(QWidget):
         self._builder_btn.setEnabled(False)
         self._builder_btn.clicked.connect(self._open_auto_builder)
         header_row.addWidget(self._builder_btn)
+        self._refresh_btn = QPushButton("⟳  Refresh")
+        self._refresh_btn.setToolTip(
+            "Look for engines, wagons and consists added since the app was opened.\n"
+            "The consist you are building is kept.")
+        self._refresh_btn.clicked.connect(self.refresh)
+        header_row.addWidget(self._refresh_btn)
         self._back_btn = QPushButton("← Back")
         self._back_btn.setObjectName("primary")
         self._back_btn.clicked.connect(self._on_back)
@@ -378,6 +409,7 @@ class NewConsistPage(QWidget):
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self._back_btn.setEnabled(not busy)
+        self._refresh_btn.setEnabled(not busy)
         self._builder_btn.setEnabled(not busy and self._file_service is not None)
         self._name_edit.setEnabled(not busy)
         self._display_edit.setEnabled(not busy)

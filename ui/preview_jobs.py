@@ -4,6 +4,8 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, Signal
 
+from services import shape_loader
+
 
 class _Signals(QObject):
     partial = Signal(object, object)         # token, payload
@@ -11,8 +13,10 @@ class _Signals(QObject):
 
 
 class _Job(QRunnable):
-    def __init__(self, token: Any, fn: Callable[[Callable[[Any], None]], Any], signals: _Signals) -> None:
+    def __init__(self, token: Any, fn: Callable[[Callable[[Any], None]], Any], signals: _Signals,
+                 wanted: Callable[[], bool] | None = None) -> None:
         super().__init__()
+        self._wanted = wanted
         self._token, self._fn, self._signals = token, fn, signals
 
     def _emit(self, signal, *args) -> None:
@@ -22,6 +26,8 @@ class _Job(QRunnable):
             pass        # the app is shutting down and the receiver is already gone
 
     def run(self) -> None:
+        if self._wanted is not None and not self._wanted():
+            return
         try:
             result = self._fn(lambda payload: self._emit(self._signals.partial, self._token, payload))
         except Exception as exc:  # surfaced to the UI as a message, never raised
@@ -35,14 +41,15 @@ class PreviewJobs(QObject):
 
     `submit(token, fn, priority)` runs `fn(emit_partial)` on a pool thread;
     `partial` / `done` are delivered on the GUI thread, tagged with the token so
-    receivers can drop results that a newer request has superseded. Higher
+    receivers can drop results that a newer request has superseded. A job whose
+    `wanted()` is False by the time its turn comes is skipped (no `done`). Higher
     priority jobs (the preview the user is looking at) jump ahead of queued
     strip renders."""
 
     partial = Signal(object, object)
     done = Signal(object, object, object)
 
-    def __init__(self, threads: int = 3, parent: QObject | None = None) -> None:
+    def __init__(self, threads: int = 4, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(threads)
@@ -55,10 +62,13 @@ class PreviewJobs(QObject):
 
     def _shutdown(self) -> None:
         self._pool.clear()                       # drop queued jobs
+        if self is PreviewJobs._shared:
+            shape_loader.shutdown()              # don't wait for a big shape
         self._pool.waitForDone(15000)
 
-    def submit(self, token: Any, fn: Callable[[Callable[[Any], None]], Any], priority: int = 0) -> None:
-        job = _Job(token, fn, self._signals)
+    def submit(self, token: Any, fn: Callable[[Callable[[Any], None]], Any], priority: int = 0,
+               wanted: Callable[[], bool] | None = None) -> None:
+        job = _Job(token, fn, self._signals, wanted)
         job.setAutoDelete(True)
         self._pool.start(job, priority)
 

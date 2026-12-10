@@ -242,15 +242,13 @@ def _render_stock_block(entry: StockEntry, uid: int, eol: str) -> str:
         lines = [
             "\t\tEngine (",
             f"\t\t\tEngineData ( {name} {folder} )",
-            f"\t\t\tUiD ( {uid} )",
-            "\t\t)",
         ]
     else:
         lines = ["\t\tWagon (", f"\t\t\tWagonData ( {name} {folder} )"]
-        if entry.flip:
-            lines.append("\t\t\tFlip ( )")
-        lines.append(f"\t\t\tUiD ( {uid} )")
-        lines.append("\t\t)")
+    if entry.flip:
+        lines.append("\t\t\tFlip ( )")
+    lines.append(f"\t\t\tUiD ( {uid} )")
+    lines.append("\t\t)")
     return eol.join(lines)
 
 
@@ -265,6 +263,9 @@ class FileService:
         # index once per directory and reuse it for the life of this FileService instance.
         self._dir_cache: dict[Path, dict[str, Path]] = {}
         self._stock_cache: dict[str, list[tuple[str, str]]] = {}
+        # .eng path -> (modified time, in-game name). Checked against the file's
+        # time, so invalidate_cache() need not drop it: re-reading is slow.
+        self._engine_names: dict[Path, tuple[int, str]] = {}
 
     def invalidate_cache(self) -> None:
         """Drop cached directory listings. Call after anything that adds/removes/renames
@@ -453,6 +454,19 @@ class FileService:
         ext = "eng" if kind == "Engine" else "wag"
         path = self.trainset_dir / folder / f"{name}.{ext}"
         return path if path.is_file() else None
+
+    def engine_ingame_name(self, name: str, folder: str) -> str:
+        """The Name shown in game, from inside the .eng file; "" if none."""
+        path = self.trainset_dir / folder / f"{name}.eng"
+        try:
+            modified = path.stat().st_mtime_ns
+        except OSError:
+            return ""
+        cached = self._engine_names.get(path)
+        if cached is None or cached[0] != modified:
+            cached = (modified, _extract_name(_read_msts_file(path)))
+            self._engine_names[path] = cached
+        return cached[1]
 
     def wagon_exists(self, name: str, folder: str) -> bool:
         wag = self.trainset_dir / folder / f"{name}.wag"

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from core.stock_labels import engine_label
 from core.stock_matcher import _TRAIN_NUMBER, signature
 from ui import theme
 from ui.stock_editor_widgets import stock_icon
@@ -72,6 +73,30 @@ class _StockList(QListWidget):
         return [STOCK_MIME]
 
 
+class _StockItem(QListWidgetItem):
+    """A list row, ordered by its label regardless of case."""
+
+    def __init__(self, kind: str, name: str, folder: str) -> None:
+        super().__init__(stock_icon(kind), name)
+        self.setData(Qt.ItemDataRole.UserRole, (kind, name, folder))
+        self.describe()
+
+    def describe(self, ingame_name: str = "") -> str:
+        """Set the label and tooltip; returns the text a search looks in."""
+        kind, name, folder = self.data(Qt.ItemDataRole.UserRole)
+        label = engine_label(name, folder, ingame_name) if kind == "Engine" else name
+        if label != self.text():
+            self.setText(label)
+        tip = f"{kind}: {name}\nFolder: {folder}"
+        if ingame_name and ingame_name != name:
+            tip += f"\nIn-game name: {ingame_name}"
+        self.setToolTip(tip)
+        return f"{label} {name} {folder} {ingame_name}".casefold()
+
+    def __lt__(self, other) -> bool:
+        return self.text().casefold() < other.text().casefold()
+
+
 def section_label(text: str) -> QLabel:
     lbl = QLabel(text)
     lbl.setObjectName("section")
@@ -100,7 +125,10 @@ class StockCatalogPanel(QWidget):
         self._fs = None
         self._loaded = False
         self._loading = False
+        self._reload_again = False         # refresh asked for during a scan
         self._worker: Worker | None = None
+        self._names_worker: Worker | None = None
+        self._generation = 0               # which listing a names scan belongs to
         # (item, search text, kind, is a train-board coach)
         self._items: list[tuple[QListWidgetItem, str, str, bool]] = []
         self._editable = False
@@ -178,6 +206,7 @@ class StockCatalogPanel(QWidget):
     def set_file_service(self, fs) -> None:
         self._fs = fs
         self._loaded = False
+        self._generation += 1
         self._list.clear()
         self._items.clear()
         self._total_lbl.setText("")
@@ -204,6 +233,13 @@ class StockCatalogPanel(QWidget):
         item = self._list.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
 
+    def mark_stale(self) -> None:
+        """Scan TRAINSET again at the next `ensure_loaded`. The current list
+        stays up until the new one is ready."""
+        self._loaded = False
+        if self._loading:
+            self._reload_again = True
+
     def ensure_loaded(self) -> None:
         if self._loaded or self._loading or not self._fs:
             return
@@ -226,22 +262,67 @@ class StockCatalogPanel(QWidget):
 
     def _on_loaded(self, items) -> None:
         self._loading = False
+        if self._reload_again:
+            # This scan began before the refresh and may have missed new stock.
+            self._reload_again = False
+            self._fs.invalidate_cache()
+            self.ensure_loaded()
+            return
         self._loaded = True
+        selected = self.current_stock()
+        scroll = self._list.verticalScrollBar().value()
         self._list.setUpdatesEnabled(False)
         self._list.clear()
         self._items.clear()
         for kind, name, folder, *rest in items:
             numbered = rest[0] if rest else is_train_board_coach(kind, name, folder)
-            it = QListWidgetItem(stock_icon(kind), name)
-            it.setData(Qt.ItemDataRole.UserRole, (kind, name, folder))
-            it.setToolTip(f"{kind}: {name}\nFolder: {folder}")
+            it = _StockItem(kind, name, folder)
             self._list.addItem(it)
-            self._items.append((it, f"{name} {folder}".casefold(), kind, numbered))
+            self._items.append((it, it.describe(), kind, numbered))
+        self._list.sortItems()
+        self._list.setUpdatesEnabled(True)
+        self._apply_filter()
+        for it, *_rest in self._items if selected else []:
+            if it.data(Qt.ItemDataRole.UserRole) == selected and not it.isHidden():
+                self._list.setCurrentItem(it)
+                break
+        self._list.verticalScrollBar().setValue(scroll)
+        self._load_engine_names()
+
+    def _load_engine_names(self) -> None:
+        """Read every engine's in-game name, then relabel the list with them.
+        Opening each .eng takes seconds, so the list is usable meanwhile."""
+        fs = self._fs
+        self._generation += 1
+        generation = self._generation
+        engines = [(name, folder) for kind, name, folder in
+                   (it.data(Qt.ItemDataRole.UserRole) for it, *_rest in self._items)
+                   if kind == "Engine"]
+
+        def load(progress=None):
+            return {(n, f): fs.engine_ingame_name(n, f) for n, f in engines}
+
+        self._names_worker = Worker(load)
+        self._names_worker.succeeded.connect(
+            lambda names: self._on_engine_names(generation, names))
+        self._names_worker.start()
+
+    def _on_engine_names(self, generation: int, names: dict) -> None:
+        if generation != self._generation:
+            return                         # the list has been rebuilt since
+        self._list.setUpdatesEnabled(False)
+        for i, (it, _text, kind, numbered) in enumerate(self._items):
+            if kind == "Engine":
+                _kind, name, folder = it.data(Qt.ItemDataRole.UserRole)
+                text = it.describe(names.get((name, folder), ""))
+                self._items[i] = (it, text, kind, numbered)
+        self._list.sortItems()
         self._list.setUpdatesEnabled(True)
         self._apply_filter()
 
     def _on_error(self, message: str) -> None:
         self._loading = False
+        self._reload_again = False
         self._total_lbl.setText("Could not list stock")
         self._total_lbl.setToolTip(message)
 

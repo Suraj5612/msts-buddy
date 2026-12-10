@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
@@ -146,6 +147,7 @@ class ConsistStrip(QScrollArea):
         self._previewer: ShapePreviewer | None = None
         self._gen = 0
         self._pix: dict[tuple, QPixmap | None] = {}     # None = failed
+        self._pending: dict[tuple, threading.Event] = {}   # queued renders; set = cancelled
         self._canvas = _Canvas()
         self._canvas.unit_clicked.connect(self.unit_clicked)
         self._canvas.unit_menu_requested.connect(self.unit_menu_requested)
@@ -179,15 +181,21 @@ class ConsistStrip(QScrollArea):
         self._pix.clear()
         self.set_units([])
 
+    def forget_pictures(self) -> None:
+        """Drop remembered pictures, so stock that had none is tried again the
+        next time the strip is rebuilt."""
+        self._pix.clear()
+
     def set_units(self, units: list[tuple[str, str, str, bool]]) -> None:
         self._gen += 1
         prev_sel = self._canvas.selected
         self._canvas.units = [_Unit(k, n, f, fl) for k, n, f, fl in units]
         self._canvas.selected = prev_sel if 0 <= prev_sel < len(units) else -1
+        wanted: dict[tuple, _Unit] = {}
         if not self._previewer:
+            self._cancel_except(wanted)
             self._canvas.relayout()
             return
-        wanted: dict[tuple, _Unit] = {}
         for u in self._canvas.units:
             if u.key in self._pix:
                 self._apply(u, self._pix[u.key])
@@ -199,12 +207,21 @@ class ConsistStrip(QScrollArea):
             else:
                 wanted.setdefault(u.key, u)
         self._canvas.relayout()
+        # Renders queued for the consist shown before would hold this one up.
+        self._cancel_except(wanted)
         previewer = self._previewer
         for key, u in wanted.items():
+            if key in self._pending:
+                continue
+            cancelled = self._pending[key] = threading.Event()
             kind, name, folder, flip = u.kind, u.name, u.folder, u.flip
             self._jobs.submit(("strip", id(self), key),
                               lambda emit, k=kind, n=name, f=folder, fl=flip: previewer.render_side(k, n, f, fl),
-                              priority=0)
+                              priority=0, wanted=lambda c=cancelled: not c.is_set())
+
+    def _cancel_except(self, keep) -> None:
+        for key in [k for k in self._pending if k not in keep]:
+            self._pending.pop(key).set()
 
     def bind_list(self, stock_list: QListWidget) -> None:
         """Keep the strip in sync with a QListWidget whose items carry a StockEntry
@@ -256,6 +273,7 @@ class ConsistStrip(QScrollArea):
         if not (isinstance(token, tuple) and len(token) == 3 and token[0] == "strip" and token[1] == id(self)):
             return
         key = token[2]
+        self._pending.pop(key, None)
         pix = None if error else array_to_pixmap(result.image, background=None)
         self._pix[key] = pix
         if len(self._pix) > 400:
