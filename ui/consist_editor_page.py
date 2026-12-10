@@ -12,6 +12,7 @@ from ui import theme
 from services.settings_service import SettingsService
 from services.shape_service import ShapeLocator
 from ui.widgets import BusyOverlay, SectionTitle, Separator, Worker
+from ui.preview_jobs import PreviewJobs
 from ui.shape_preview_widget import ShapePreviewWidget
 from ui.consist_strip import ConsistStrip
 from ui.consist_content_panel import ConsistContentPanel
@@ -132,15 +133,18 @@ class ConsistEditorPage(QWidget):
     All-consists mode (``all_consists=True``): its own sidebar entry, listing
     every .con file in TRAINS\\CONSISTS. The list is loaded in the background
     the first time the page is shown after services are (re)built, and again
-    on Reload."""
+    on Refresh."""
 
     status_message = Signal(str)
     back_requested = Signal()
+    stock_refreshed = Signal()      # disk caches were dropped: other pages are out of date
 
     def __init__(self, parent: QWidget | None = None, *, all_consists: bool = False) -> None:
         super().__init__(parent)
         self._all_mode = all_consists
         self._needs_load = all_consists
+        self._stale = False             # another page refreshed: re-read when shown
+        self._locator = None
         self._file_service = None
         self._editor: ConsistEditor | None = None
         self._usages: list[ConsistUsage] = []
@@ -152,6 +156,13 @@ class ConsistEditorPage(QWidget):
         self._previewer = None
         self._stock_fixer = None
         self._auto_fixer: AutoFixer | None = None
+        # Consists are read in the background; only the latest one asked for is shown.
+        self._loader = PreviewJobs(threads=1, parent=self)
+        self._loader.done.connect(self._on_loader_done)
+        self._load_gen = 0
+        self._load_unit = 0             # unit to select once loaded
+        self._lengths_queued = False
+        self._known_stock: dict[tuple[str, str, str], bool] = {}   # of the open consist
         self._build_ui()
         self._overlay = BusyOverlay(self)
         self._refresh_button_states()
@@ -160,11 +171,36 @@ class ConsistEditorPage(QWidget):
         self._file_service = fs
         self._catalog.set_file_service(fs)
         locator = ShapeLocator(fs) if fs else None
+        self._locator = locator
+        self._known_stock = {}
         self._content.set_file_fn(
             (lambda e: fs.stock_file(e.kind, e.name, e.folder)) if fs else (lambda _e: None))
         self._content.set_length_fn(
-            (lambda e: locator.stock_length(e.kind, e.name, e.folder)) if locator
-            else (lambda _e: None))
+            (lambda e: self._unit_length(locator, e)) if locator else (lambda _e: None))
+
+    def _unit_length(self, locator: ShapeLocator, entry: StockEntry) -> float | None:
+        """A unit's length if already known; otherwise it is read in the background."""
+        if locator.length_known(entry.kind, entry.name, entry.folder):
+            return locator.stock_length(entry.kind, entry.name, entry.folder)
+        if not self._lengths_queued:
+            self._lengths_queued = True
+            QTimer.singleShot(0, self._read_lengths)     # once all rows are in
+        return None
+
+    def _read_lengths(self) -> None:
+        self._lengths_queued = False
+        locator, gen = self._locator, self._load_gen
+        stock = {(e.kind, e.name, e.folder) for e in self._content.entries()}
+        if not locator or not stock:
+            return
+
+        def job(_emit):
+            for key in stock:
+                if gen != self._load_gen:      # another consist was opened
+                    return
+                locator.stock_length(*key)
+
+        self._loader.submit(("lengths", gen), job, wanted=lambda: gen == self._load_gen)
 
     def set_consist_editor(self, editor: ConsistEditor) -> None:
         self._editor = editor
@@ -202,15 +238,17 @@ class ConsistEditorPage(QWidget):
         else:
             header_row.addWidget(SectionTitle("Edit Consists", "Consists used by the last-checked activity"))
         header_row.addStretch()
-        if self._all_mode:
-            self._back_btn = QPushButton("⟳  Reload")
-            self._back_btn.setToolTip("Re-read every consist file from disk")
-            self._back_btn.clicked.connect(self._on_reload)
-        else:
+        self._refresh_btn = QPushButton("⟳  Refresh")
+        self._refresh_btn.setToolTip(
+            "Look for consists, engines and wagons added since the app was opened.\n"
+            "Unsaved changes to the open consist are kept.")
+        self._refresh_btn.clicked.connect(self.refresh)
+        header_row.addWidget(self._refresh_btn)
+        if not self._all_mode:
             self._back_btn = QPushButton("← Back to Check")
             self._back_btn.setObjectName("primary")
             self._back_btn.clicked.connect(self._on_back)
-        header_row.addWidget(self._back_btn)
+            header_row.addWidget(self._back_btn)
         root.addLayout(header_row)
         root.addWidget(Separator())
 
@@ -359,6 +397,8 @@ class ConsistEditorPage(QWidget):
         super().showEvent(event)
         if self._all_mode and self._needs_load:
             self.load_all()
+        elif self._stale:
+            self._reload_lists()
 
     # ── Entry point ──────────────────────────────────────────────────────
 
@@ -403,17 +443,102 @@ class ConsistEditorPage(QWidget):
         self._populate([], [], "Could not read the consists folder")
         self._set_status(f"Error: {msg}", theme.ERROR)
 
-    def _on_reload(self) -> None:
-        if not self._confirm_discard_if_dirty():
+    # ── Refresh ──────────────────────────────────────────────────────────
+
+    def refresh(self) -> None:
+        """Pick up stock and consists added to the MSTS folder while the app
+        is open. The open consist, and unsaved edits to it, are kept."""
+        if not self._file_service or not self._editor:
             return
-        self._dirty = False
-        self.load_all()
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self._file_service.invalidate_cache()
+        if self._previewer:
+            self._previewer.clear_cache()
+        self.mark_stale()
+        self._reload_lists()
+        self.stock_refreshed.emit()
+
+    def mark_stale(self) -> None:
+        """Files changed on disk: read them again when next shown."""
+        self._stale = True
+        self._known_stock = {}
+        if self._locator:
+            self._locator.clear_cache()
+        self._strip.forget_pictures()
+        self._catalog.mark_stale()
+
+    def _reload_lists(self) -> None:
+        """Re-read the consist list and the stock list in the background."""
+        if not self._editor or (self._worker is not None and self._worker.isRunning()):
+            return
+        self._stale = False
+        self._needs_load = False
+        self._catalog.ensure_loaded()
+        editor, usages = self._editor, list(self._usages)
+        if self._all_mode:
+            job = lambda progress=None: editor.list_all_consists(progress)
+        else:
+            job = lambda progress=None: [(u, editor.check_health(u.consist)) for u in usages]
+        self._set_busy(True, "Refreshing, please wait…")
+        self._worker = Worker(job)
+        self._worker.progress.connect(
+            lambda pct, name: self._overlay.set_progress(pct, f"Refreshing, please wait…\n{name}"))
+        self._worker.succeeded.connect(self._on_refreshed)
+        self._worker.error.connect(self._on_refresh_error)
+        self._worker.start()
+
+    def _on_refreshed(self, rows) -> None:
+        self._set_busy(False)
+        row = self._consist_list.currentRow()
+        key = self._usages[row].consist.name.casefold() if 0 <= row < len(self._usages) else None
+        target = next((i for i, (u, _h) in enumerate(rows) if u.consist.name.casefold() == key), None)
+        if self._dirty and (target is None or rows[target][1].con_path is None):
+            # The file being edited is gone: leave everything as it is.
+            self._content.recheck()
+            self._set_status("This consist's file no longer exists, so the list was not refreshed. "
+                             "Your unsaved changes are still here.", theme.WARNING)
+            return
+        unit = self._content.current_row()
+        edits, current = (self._content.entries(), self._current) if self._dirty else (None, None)
+
+        self._populate([u for u, _h in rows], [h for _u, h in rows],
+                       "No consist files found in TRAINS\\CONSISTS" if self._all_mode
+                       else "This activity has no consists to edit",
+                       select_row=target or 0, keep_filter=True)
+        if edits is not None:
+            self._load_gen += 1            # keep the edits, not the file's content
+            self._content.set_title("CONSIST CONTENT")
+            self._file_lbl.setText(current.file_path.name)
+            self._current = current
+            self._content.set_entries(edits)
+            self._dirty = True
+            self._refresh_button_states()
+            if target is not None and self._content.count():
+                self._content.list_widget.setCurrentRow(
+                    min(max(unit, 0), self._content.count() - 1))
+        elif target is not None:
+            self._load_unit = max(unit, 0)
+        item = self._consist_list.currentItem()
+        if item is not None:
+            self._consist_list.scrollToItem(item)
+        broken = sum(h.broken for h in self._health)
+        self.status_message.emit(
+            f"Refreshed trainset and {len(rows)} consists" + (f" — {broken} broken" if broken else ""))
+
+    def _on_refresh_error(self, msg: str) -> None:
+        self._set_busy(False)
+        self._stale = True
+        self._set_status(f"Could not refresh: {msg}", theme.ERROR)
 
     # ── Shared list population ───────────────────────────────────────────
 
     def _populate(self, usages: list[ConsistUsage], health: list[ConsistHealth],
-                  empty_message: str) -> None:
+                  empty_message: str, select_row: int = 0, keep_filter: bool = False) -> None:
+        self._load_gen += 1
+        self._known_stock = {}
         self._dirty = False
+        self._stale = False
         self._current = None
         self._previous_row = None
         self._consist_list.clear()
@@ -425,9 +550,10 @@ class ConsistEditorPage(QWidget):
         self._usages = usages
         self._health = health
 
-        self._broken_only.blockSignals(True)
-        self._broken_only.setChecked(False)
-        self._broken_only.blockSignals(False)
+        if not keep_filter:
+            self._broken_only.blockSignals(True)
+            self._broken_only.setChecked(False)
+            self._broken_only.blockSignals(False)
 
         self._consist_list.blockSignals(True)
         self._consist_list.setUpdatesEnabled(False)
@@ -443,7 +569,7 @@ class ConsistEditorPage(QWidget):
 
         self._catalog.ensure_loaded()
         if self._usages:
-            self._consist_list.setCurrentRow(0)
+            self._consist_list.setCurrentRow(select_row)
         else:
             self._content.set_title(empty_message)
 
@@ -467,16 +593,60 @@ class ConsistEditorPage(QWidget):
 
         con = self._usages[row].consist
         con_path = self._health[row].con_path
-        if not con_path or not con_path.exists() or not self._editor:
+        self._current = None
+        self._known_stock = {}
+        self._load_unit = 0
+        self._load_gen += 1
+        self._refresh_button_states()
+        self._apply_filter()
+        if not con_path or not self._editor:
             self._content.set_title(f"{con.name} — file not found")
             self._file_lbl.setText("—")
-            self._current = None
-            self._refresh_button_states()
-            self._apply_filter()
             return
 
-        self._current = self._editor.load(con_path)
-        self._set_health(row, self._editor.health_of(self._current))
+        self._content.set_title("Loading…")
+        self._file_lbl.setText(con_path.name)
+        editor, gen = self._editor, self._load_gen
+
+        def load(_emit):
+            if not con_path.exists():
+                return row, None, None, {}
+            known: dict[tuple[str, str, str], bool] = {}
+
+            def exists(entry: StockEntry) -> bool:
+                key = (entry.kind, entry.folder.casefold(), entry.name.casefold())
+                if key not in known:
+                    known[key] = editor.stock_exists(entry)
+                return known[key]
+
+            consist = editor.load(con_path)
+            return row, consist, editor.health_of(consist, exists), known
+
+        self._loader.submit(("load", gen), load, priority=1,
+                            wanted=lambda: gen == self._load_gen)
+
+    def _on_loader_done(self, token, result, error) -> None:
+        what, gen = token
+        if gen != self._load_gen:
+            return                         # another consist was opened meanwhile
+        if what == "lengths":
+            if not error:
+                self._content.refresh_length()
+            return
+        row = self._consist_list.currentRow()
+        if not 0 <= row < len(self._usages):
+            return
+        con = self._usages[row].consist
+        consist = None
+        if not error:
+            row, consist, health, self._known_stock = result
+        if consist is None:
+            self._content.set_title(f"{con.name} — {error or 'file not found'}")
+            self._file_lbl.setText("—")
+            return
+
+        self._current = consist
+        self._set_health(row, health)
         if self._current.parse_error:
             self._content.set_title(f"{con.name} — {self._current.parse_error}")
             self._file_lbl.setText(self._current.file_path.name)
@@ -487,14 +657,22 @@ class ConsistEditorPage(QWidget):
         self._file_lbl.setText(self._current.file_path.name)
         self._content.set_entries(self._current.entries)
         self._refresh_button_states()
-        self._content.select_first()
+        if self._content.count():
+            self._content.list_widget.setCurrentRow(min(self._load_unit, self._content.count() - 1))
 
     def _stock_exists(self, entry: StockEntry) -> bool:
-        return self._editor.stock_exists(entry) if self._editor else True
+        if not self._editor:
+            return True
+        key = (entry.kind, entry.folder.casefold(), entry.name.casefold())
+        if key not in self._known_stock:
+            self._known_stock[key] = self._editor.stock_exists(entry)
+        return self._known_stock[key]
 
     # ── Broken / OK status ───────────────────────────────────────────────
 
     def _set_health(self, row: int, health: ConsistHealth) -> None:
+        if self._health[row] == health:
+            return
         self._health[row] = health
         item = self._consist_list.item(row)
         if item is not None:
@@ -783,7 +961,9 @@ class ConsistEditorPage(QWidget):
         self._status_lbl.setText(f"<span style='color:{theme.ERROR};'>Error: {msg}</span>")
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
-        self._back_btn.setEnabled(not busy)
+        self._refresh_btn.setEnabled(not busy)
+        if not self._all_mode:
+            self._back_btn.setEnabled(not busy)
         self._consist_list.setEnabled(not busy)
         self._search.setEnabled(not busy)
         if busy:

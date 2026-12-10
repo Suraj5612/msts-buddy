@@ -173,20 +173,22 @@ class ShapePreviewWidget(QWidget):
             return
         kind, name, folder = self._pending
         previewer = self._previewer
+        gen = self._gen
+        wanted = lambda: self._gen == gen     # False once something else is selected
 
         if self._use_gl():
             def gl_job(emit):
                 emit(("info", previewer.info(kind, name, folder)))
                 return previewer.load_scene(kind, name, folder)
 
-            self._jobs.submit(self._token(), gl_job, priority=10)
+            self._jobs.submit(self._token(), gl_job, priority=10, wanted=wanted)
             return
 
         def job(emit):
             emit(("info", previewer.info(kind, name, folder)))
             return previewer.render(kind, name, folder, on_draft=lambda d: emit(("draft", d)))
 
-        self._jobs.submit(self._token(), job, priority=10)
+        self._jobs.submit(self._token(), job, priority=10, wanted=wanted)
 
     def _mine(self, token) -> bool:
         return isinstance(token, tuple) and len(token) == 3 and token[0] == "hero" \

@@ -139,6 +139,13 @@ class MainWindow(QMainWindow):
         new_consist_page: NewConsistPage = self._pages["new_consist"]  # type: ignore
         new_consist_page.back_requested.connect(lambda: self._navigate("dashboard"))
 
+        # Refresh on one consist page: the other two re-read when next shown
+        consist_pages = [consist_editor_page, self._pages["all_consists"], new_consist_page]
+        for page in consist_pages:
+            for other in consist_pages:
+                if other is not page:
+                    page.stock_refreshed.connect(other.mark_stale)
+
     def _rebuild_services(self) -> None:
         if self._settings.is_configured():
             root = self._settings.get_msts_root()

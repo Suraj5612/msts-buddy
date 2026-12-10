@@ -377,6 +377,11 @@ class ShapeLocator:
         self._lengths: dict[tuple[str, str, str], float | None] = {}
         self._attachments: dict[tuple[str, str, str], list[ShapeAttachment]] = {}
 
+    def clear_cache(self) -> None:
+        """Forget remembered lengths and attachments (stock changed on disk)."""
+        self._lengths.clear()
+        self._attachments.clear()
+
     def stock_dir(self, folder: str) -> Path:
         return self._fs.trainset_dir / folder
 
@@ -477,6 +482,10 @@ class ShapeLocator:
         if key not in self._lengths:
             self._lengths[key] = self._read_length(kind, name, folder)
         return self._lengths[key]
+
+    def length_known(self, kind: str, name: str, folder: str) -> bool:
+        """Whether stock_length() can answer without reading files."""
+        return (kind, name.casefold(), folder.casefold()) in self._lengths
 
     def _read_length(self, kind: str, name: str, folder: str) -> float | None:
         ext = ".eng" if kind == "Engine" else ".wag"

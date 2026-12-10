@@ -45,6 +45,7 @@ class ConsistContentPanel(QWidget):
         self._length: Callable[[StockEntry], float | None] = lambda _e: None
         self._stock_file: Callable[[StockEntry], Path | None] = lambda _e: None
         self._editable = False
+        self._filling = False      # set_entries is adding rows
 
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
@@ -118,7 +119,7 @@ class ConsistContentPanel(QWidget):
         edit = self._editable
         menu = QMenu(self)
         flip = menu.addAction("Unflip" if entry.flip else "Flip", self._flip)
-        flip.setEnabled(edit and entry.kind == "Wagon")
+        flip.setEnabled(edit)
         menu.addSeparator()
         menu.addAction("Move Left", lambda: self._move(-1)).setEnabled(edit and row > 0)
         menu.addAction("Move Right", lambda: self._move(1)).setEnabled(edit and row < count - 1)
@@ -169,9 +170,24 @@ class ConsistContentPanel(QWidget):
         self._list.clear()
 
     def set_entries(self, entries: list[StockEntry]) -> None:
-        self._list.clear()
-        for e in entries:
-            self._list.addItem(self._make_item(e))
+        self._filling = True       # total up once at the end, not per row
+        try:
+            self._list.clear()
+            for e in entries:
+                self._list.addItem(self._make_item(e))
+        finally:
+            self._filling = False
+        self._update_units()
+
+    def refresh_length(self) -> None:
+        """Show the total again after unit lengths became known."""
+        self._update_length()
+
+    def recheck(self) -> None:
+        """Rebuild the rows (edits kept) after stock changed on disk."""
+        row = self._list.currentRow()
+        self.set_entries(self.entries())
+        self._list.setCurrentRow(row)
 
     def entries(self) -> list[StockEntry]:
         return [self._list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self._list.count())]
@@ -226,7 +242,7 @@ class ConsistContentPanel(QWidget):
     def _swap(self, item: QListWidgetItem, kind: str, name: str, folder: str) -> StockEntry:
         old: StockEntry = item.data(Qt.ItemDataRole.UserRole)
         new = StockEntry(kind=kind, name=name, folder=folder, uid=old.uid,
-                         flip=old.flip and kind == "Wagon")
+                         flip=old.flip)
         fresh = self._make_item(new)
         item.setData(Qt.ItemDataRole.UserRole, new)
         item.setText(fresh.text())
@@ -352,6 +368,8 @@ class ConsistContentPanel(QWidget):
         return item
 
     def _update_units(self, *_args) -> None:
+        if self._filling:
+            return
         self._units_lbl.setText(f"Units: {self._list.count()}")
         self._update_length()
         self._update_buttons()
@@ -383,8 +401,7 @@ class ConsistContentPanel(QWidget):
         self._remove_btn.setEnabled(sel)
         self._up_btn.setEnabled(sel and row > 0)
         self._down_btn.setEnabled(sel and row < count - 1)
-        entry = self.current_entry() if sel else None
-        self._flip_btn.setEnabled(entry is not None and entry.kind == "Wagon")
+        self._flip_btn.setEnabled(sel)
 
     def _move(self, delta: int) -> None:
         row = self._list.currentRow()
@@ -411,8 +428,6 @@ class ConsistContentPanel(QWidget):
         if item is None:
             return
         entry: StockEntry = item.data(Qt.ItemDataRole.UserRole)
-        if entry.kind != "Wagon":
-            return
         entry.flip = not entry.flip
         item.setData(Qt.ItemDataRole.UserRole, entry)
         item.setText(row_text(entry, self._exists(entry)))

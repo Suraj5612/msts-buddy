@@ -7,6 +7,16 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
+## 1.8
+
+### Added
+- **Loco names in stock search** – in Edit Consists and New Consist, the stock search now shows what each loco is: searching "CNB" gives "BGPro WAP7 CNB 32145" instead of just "CNB_32145". You can search by maker, class, shed or number, in any order (e.g. "cnb wap7").
+- **Refresh button** – Edit Consists, All Consists and New Consist now have a ⟳ Refresh button that picks up consists and stock you have just added, without restarting the tool. Unsaved changes are kept.
+
+### Fixed
+- **Freezing when switching consists** – clicking quickly through All Consists no longer makes the tool stop responding.
+- **Faster consist preview** – the preview strip at the bottom no longer wastes time on consists you have already moved past, and very large loco models load without holding up the tool.
+
 ## 1.7
 
 ### Added

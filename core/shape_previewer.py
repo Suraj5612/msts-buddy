@@ -17,6 +17,7 @@ from services.logger_service import LoggerService
 from services.mesh_cache import MeshCache
 from services.preview_cache import PreviewCache
 from services.shape_service import ShapeError, ShapeLocator, load_shape
+from services.shape_loader import load_shape_isolated
 from services.texture_decoder import TextureError, load_texture
 
 # Hero view: TSRE-style low 3/4 view, nose toward the viewer on the left.
@@ -64,6 +65,9 @@ class ShapePreviewer:
         self._textures: dict[tuple[str, int], TextureImage | None] = {}
         self._info: dict[tuple, dict[str, str]] = {}
         self._meshes: OrderedDict[str, ShapeMesh] = OrderedDict()
+        self._mesh_locks: dict[str, threading.Lock] = {}   # shape -> held while it loads
+        # The bulk builder already runs in worker processes of its own.
+        self._load_shape = load_shape_isolated if persist_meshes else load_shape
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tex")
 
     # ── keys / memory cache ──────────────────────────────────────────────
@@ -175,6 +179,7 @@ class ShapePreviewer:
             self._textures.clear()
             self._info.clear()
             self._meshes.clear()
+        self._locator.clear_cache()
 
     @property
     def mesh_cache(self) -> MeshCache | None:
@@ -215,6 +220,12 @@ class ShapePreviewer:
     def _mesh(self, shape_path: Path) -> ShapeMesh:
         key = str(shape_path).casefold()
         with self._lock:
+            loading = self._mesh_locks.setdefault(key, threading.Lock())
+        with loading:        # several views of one shape: load it only once
+            return self._load_mesh(key, shape_path)
+
+    def _load_mesh(self, key: str, shape_path: Path) -> ShapeMesh:
+        with self._lock:
             mesh = self._meshes.get(key)
             if mesh is not None:
                 self._meshes.move_to_end(key)
@@ -223,7 +234,7 @@ class ShapePreviewer:
         mesh = self._mesh_disk.load(disk_key) if disk_key else None
         if mesh is None:
             t0 = time.perf_counter()
-            mesh = load_shape(shape_path, MAX_TRIS)
+            mesh = self._load_shape(shape_path, MAX_TRIS)
             if disk_key and MeshCache.worth_saving(time.perf_counter() - t0):
                 self._mesh_disk.save(disk_key, mesh)
         with self._lock:

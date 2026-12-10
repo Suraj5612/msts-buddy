@@ -41,7 +41,7 @@ class StockEntry:
     name: str
     folder: str
     uid: int | None = None     # None => new entry; writer assigns on save
-    flip: bool = False         # wagons only
+    flip: bool = False         # unit faces backwards
 
 
 @dataclass
