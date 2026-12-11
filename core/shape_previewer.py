@@ -246,7 +246,12 @@ class ShapePreviewer:
     def _attachment_sig(self, kind: str, name: str, folder: str) -> str:
         """Identifies the attached shapes (and their file versions) for cache keys."""
         parts = []
+        stock_dir = self._locator.stock_dir(folder)
         for a in self._locator.find_attachments(kind, name, folder):
+            if a.path.parent != stock_dir:
+                # Pictures saved before "//Boards/x.ace" textures were found show
+                # grey boards; the tag makes just those stock render again.
+                parts.append("subfolder-textures")
             try:
                 st = a.path.stat()
                 stamp = f"{st.st_mtime_ns}:{st.st_size}"

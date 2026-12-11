@@ -389,7 +389,9 @@ class ShapeLocator:
         """Resolve a reference like "../other.folder/Shape.s" (any slash style, any
         letter case) against base_dir, using FileService's cached case-insensitive
         file lookup for the final component."""
-        parts = [p for p in re.split(r"[\\/]+", ref.strip().strip('"')) if p and p != "."]
+        # Some packs pad the quoted path with spaces: Shape( " //Boards/x.s " )
+        parts = [p.strip() for p in re.split(r"[\\/]+", ref.strip().strip('"'))]
+        parts = [p for p in parts if p and p != "."]
         if not parts:
             return None
         current = base_dir
@@ -410,7 +412,10 @@ class ShapeLocator:
         if not parent.is_dir():
             return None
         wanted = name.casefold()
-        return next((c for c in parent.iterdir() if c.is_dir() and c.name.casefold() == wanted), None)
+        try:
+            return next((c for c in parent.iterdir() if c.is_dir() and c.name.casefold() == wanted), None)
+        except OSError:      # unreadable folder: same as not found
+            return None
 
     def _shape_ref_in(self, stock_file: Path, depth: int = 0) -> Path | None:
         """Find the WagonShape/EngineShape named by a stock file, following
@@ -589,12 +594,22 @@ class ShapeLocator:
         folder next to the stock folders. `stock_dir` adds the owning stock's
         folder for attached (FreightAnimStatic) shapes, whose textures often
         live with the wagon rather than next to the attached .s."""
-        stem = Path(image_name).stem
-        wanted = [image_name, stem + ".ace", stem + ".dds"]
+        # Some shapes name textures with a folder: "//Boards/board.ace". (Not left
+        # to Path(), which reads a leading "//" as a network share.)
+        folder, _, file_name = image_name.strip().strip('"').replace("\\", "/").rpartition("/")
+        file_name = file_name.strip()
+        stem = Path(file_name).stem
+        wanted = [file_name, stem + ".ace", stem + ".dds"]
         _subdirs = ("TEXTURES", "TEXTURE", "NIGHT", "SNOW", "WINTER", "AUTUMN", "SPRING")
         bases = [shape_path.parent]
         if stock_dir is not None and stock_dir != shape_path.parent:
             bases.append(stock_dir)
+        if folder:
+            for base in bases:
+                for fname in wanted:
+                    hit = self._resolve(base, f"{folder}/{fname}")
+                    if hit:
+                        return hit
         local = [d for b in bases for d in (b, *(b / v for v in _subdirs))]
         for directory in (*local,
                           self._fs.trainset_dir / "TEXTURES", self._fs.root / "GLOBAL" / "TEXTURES"):
