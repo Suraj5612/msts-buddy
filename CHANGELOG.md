@@ -7,6 +7,11 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
+## 1.9
+
+### Fixed
+- **Missing previews and trainboards** – some coaches (e.g. JJJPro double deckers) showed no preview at all, or had blank grey boards, zone logos and markings. They now show correctly.
+
 ## 1.8
 
 ### Added
