@@ -20,6 +20,7 @@ from core.consist_replacer import ConsistReplacer
 from core.activity_deleter import ActivityDeleter
 from core.stock_fixer import StockFixer
 from core.auto_fixer import AutoFixer
+from core.tboard_replacer import TBoardReplacer
 from core.support_desk import SupportDesk
 from services.license_service import LicenseService
 from core.consist_editor import ConsistEditor
@@ -187,6 +188,8 @@ class MainWindow(QMainWindow):
         consist_editor_page.set_consist_editor(consist_editor)
         consist_editor_page.set_stock_fixer(stock_fixer)
         consist_editor_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
+        tboard_replacer = TBoardReplacer(self._fs, self._logger)
+        consist_editor_page.set_tboard_replacer(tboard_replacer)
         shape_previewer = ShapePreviewer(self._fs, self._logger)
         consist_editor_page.set_shape_previewer(shape_previewer)
 
@@ -194,6 +197,7 @@ class MainWindow(QMainWindow):
         all_consists_page.set_file_service(self._fs)
         all_consists_page.set_stock_fixer(stock_fixer)
         all_consists_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
+        all_consists_page.set_tboard_replacer(tboard_replacer)
         all_consists_page.set_shape_previewer(shape_previewer)
         all_consists_page.set_consist_editor(consist_editor)   # last: may start loading
 

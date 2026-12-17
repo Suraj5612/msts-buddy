@@ -48,7 +48,7 @@ class _Canvas(QWidget):
         self.units: list[_Unit] = []
         self.selected = -1
         self.scale = 1.0          # < 1 when the strip has been dragged shorter
-        self._natural_w = 10
+        self.natural_w = 10       # full-size width of all units
         self.setMinimumHeight(int(NATURAL_H * _MIN_SCALE))
         self._label_font = QFont()
         self._label_font.setPixelSize(15)
@@ -56,14 +56,18 @@ class _Canvas(QWidget):
         self._name_font = QFont()
         self._name_font.setPixelSize(12)
 
-    def relayout(self) -> None:
+    def place_units(self) -> None:
+        """Work out every unit's place and the full-size width."""
         x = _GAP
         for u in self.units:
             u.w = u.pixmap.width() if u.pixmap else int(_DEFAULT_LEN_M * SIDE_PPM)
             u.x = x
             x += u.w + _GAP
-        self._natural_w = max(x, 10)
-        self.setFixedSize(max(int(self._natural_w * self.scale), 10), int(NATURAL_H * self.scale))
+        self.natural_w = max(x, 10)
+
+    def apply_scale(self, scale: float) -> None:
+        self.scale = scale
+        self.setFixedSize(max(int(self.natural_w * scale), 10), int(NATURAL_H * scale))
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -169,12 +173,30 @@ class ConsistStrip(QScrollArea):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        bar = self.horizontalScrollBar()
-        room = self.height() - 2 - (bar.sizeHint().height() if self._canvas.width() > self.width() else 0)
-        scale = min(1.0, max(_MIN_SCALE, room / NATURAL_H))
-        if abs(scale - self._canvas.scale) > 0.005:
-            self._canvas.scale = scale
-            self._canvas.relayout()
+        self._fit()
+
+    def _relayout(self) -> None:
+        """The units or their pictures changed."""
+        self._canvas.place_units()
+        self._fit()
+
+    def _fit(self) -> None:
+        self._canvas.apply_scale(self._scale_for(self._canvas.natural_w))
+
+    def _scale_for(self, natural_w: int) -> float:
+        """The scale that fills the strip's height. Must depend only on the
+        strip's outer size and the consist's full-size width, never on the
+        current scale or on whether the scroll bar is showing: each of those
+        changes the other, and a consist about as wide as the strip (4-5
+        locos) then flips between two sizes forever, freezing the app."""
+        def clamp(room: int) -> float:
+            return min(1.0, max(_MIN_SCALE, room / NATURAL_H))
+
+        room = self.height() - 2
+        scale = clamp(room)
+        if natural_w * scale > self.width() - 2:         # needs the scroll bar
+            scale = clamp(room - self.horizontalScrollBar().sizeHint().height())
+        return scale
 
     def set_previewer(self, previewer: ShapePreviewer | None) -> None:
         self._previewer = previewer
@@ -194,7 +216,7 @@ class ConsistStrip(QScrollArea):
         wanted: dict[tuple, _Unit] = {}
         if not self._previewer:
             self._cancel_except(wanted)
-            self._canvas.relayout()
+            self._relayout()
             return
         for u in self._canvas.units:
             if u.key in self._pix:
@@ -206,7 +228,7 @@ class ConsistStrip(QScrollArea):
                 self._apply(u, self._pix[u.key])
             else:
                 wanted.setdefault(u.key, u)
-        self._canvas.relayout()
+        self._relayout()
         # Renders queued for the consist shown before would hold this one up.
         self._cancel_except(wanted)
         previewer = self._previewer
@@ -284,4 +306,4 @@ class ConsistStrip(QScrollArea):
                 self._apply(u, pix)
                 changed = True
         if changed:
-            self._canvas.relayout()
+            self._relayout()

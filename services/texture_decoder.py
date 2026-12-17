@@ -264,7 +264,13 @@ def load_texture(path: Path, max_size: int = 512) -> TextureImage:
         data = path.read_bytes()
     except OSError as exc:
         raise TextureError(str(exc)) from exc
-    ext = path.suffix.lower()
-    if ext == ".dds" or data[:4] == b"DDS ":
-        return _decode_dds(data, max_size)
-    return _decode_ace(data, max_size)
+    if path.suffix.lower() == ".dds" or data[:4] == b"DDS ":
+        texture = _decode_dds(data, max_size)
+    else:
+        texture = _decode_ace(data, max_size)
+    step = texture.width // max_size
+    if step < 2 or texture.height < step:
+        return texture
+    # A big texture without mip levels (4096 px wide: 64 MB) comes back at full
+    # size; keep only the pixels a preview can show.
+    return _finish(texture.rgba[::step, ::step].copy())
