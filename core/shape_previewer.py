@@ -31,6 +31,12 @@ GPU_TEXTURE_PX = 1024                 # sharper textures for the zoomable 3D vie
 SIDE_PPM = 26.0                       # pixels per metre
 SIDE_Y_RANGE = (-0.45, 4.9)           # metres above rail
 
+# Drawing a detailed loco needs hundreds of MB for a moment, so only this many
+# pictures are drawn at once: a consist full of them must not use up the memory.
+_RENDERS_AT_ONCE = 2
+
+_TEXTURE_CACHE_BYTES = 256 * 1024 * 1024    # decoded textures kept for the next stock
+
 _MEM_CACHE = 48
 _MESH_CACHE = 16                      # parsed meshes (main + attached shapes) shared by hero/side/flip
 
@@ -62,12 +68,14 @@ class ShapePreviewer:
         self._mesh_disk = MeshCache() if persist_meshes else None
         self._lock = threading.Lock()
         self._mem: OrderedDict[tuple, ShapePreview] = OrderedDict()
-        self._textures: dict[tuple[str, int], TextureImage | None] = {}
+        self._textures: OrderedDict[tuple[str, int], TextureImage | None] = OrderedDict()
+        self._texture_bytes = 0
         self._info: dict[tuple, dict[str, str]] = {}
         self._meshes: OrderedDict[str, ShapeMesh] = OrderedDict()
         self._mesh_locks: dict[str, threading.Lock] = {}   # shape -> held while it loads
         # The bulk builder already runs in worker processes of its own.
         self._load_shape = load_shape_isolated if persist_meshes else load_shape
+        self._render_slots = threading.Semaphore(_RENDERS_AT_ONCE)
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tex")
 
     # ── keys / memory cache ──────────────────────────────────────────────
@@ -133,9 +141,9 @@ class ShapePreviewer:
         shape_path, mesh, textures, missing = self._prepare(kind, name, folder)
         kwargs = dict(width=HERO_W, height=HERO_H, yaw_deg=HERO_YAW, pitch_deg=HERO_PITCH)
         if on_draft is not None and mesh.triangle_count < 80_000:
-            draft = render_mesh(mesh, textures, ss=1, **kwargs)
+            draft = self._draw(mesh, textures, ss=1, **kwargs)
             on_draft(ShapePreview(draft, mesh.triangle_count, shape_path.name, missing, draft=True))
-        image = render_mesh(mesh, textures, **kwargs)
+        image = self._draw(mesh, textures, **kwargs)
         preview = ShapePreview(image, mesh.triangle_count, shape_path.name, missing)
         self._store("hero", kind, name, folder, False, shape_path, preview)
         return preview
@@ -147,8 +155,8 @@ class ShapePreviewer:
         if hit is not None:
             return hit
         shape_path, mesh, textures, missing = self._prepare(kind, name, folder)
-        image = render_mesh(mesh, textures, yaw_deg=90.0 if flip else -90.0, pitch_deg=0.0,
-                            ppm=SIDE_PPM, y_range=SIDE_Y_RANGE)
+        image = self._draw(mesh, textures, yaw_deg=90.0 if flip else -90.0, pitch_deg=0.0,
+                           ppm=SIDE_PPM, y_range=SIDE_Y_RANGE)
         preview = ShapePreview(image, mesh.triangle_count, shape_path.name, missing,
                                length_m=image.shape[1] / SIDE_PPM)
         self._store("side", kind, name, folder, flip, shape_path, preview)
@@ -177,6 +185,7 @@ class ShapePreviewer:
         with self._lock:
             self._mem.clear()
             self._textures.clear()
+            self._texture_bytes = 0
             self._info.clear()
             self._meshes.clear()
         self._locator.clear_cache()
@@ -186,6 +195,10 @@ class ShapePreviewer:
         return self._mesh_disk
 
     # ── internals ────────────────────────────────────────────────────────
+
+    def _draw(self, mesh: ShapeMesh, textures: list[TextureImage | None], **kwargs) -> np.ndarray:
+        with self._render_slots:
+            return render_mesh(mesh, textures, **kwargs)
 
     def _view_params(self, view: str, flip: bool) -> tuple:
         if view == "hero":
@@ -326,6 +339,7 @@ class ShapePreviewer:
         key = (str(path).casefold(), tex_px)
         with self._lock:
             if key in self._textures:
+                self._textures.move_to_end(key)
                 return self._textures[key]
         try:
             tex = load_texture(path, tex_px)
@@ -333,7 +347,10 @@ class ShapePreviewer:
             self._logger.warning(f"Preview: cannot decode texture {path.name}: {exc}")
             tex = None
         with self._lock:
-            if len(self._textures) > 96:   # bound memory
-                self._textures.clear()
-            self._textures[key] = tex
+            if key not in self._textures:        # another thread may have loaded it too
+                self._textures[key] = tex
+                self._texture_bytes += tex.rgba.nbytes if tex is not None else 0
+            while self._texture_bytes > _TEXTURE_CACHE_BYTES:
+                _key, old = self._textures.popitem(last=False)     # least recently used
+                self._texture_bytes -= old.rgba.nbytes if old is not None else 0
         return tex

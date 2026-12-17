@@ -19,7 +19,9 @@ from ui.consist_content_panel import ConsistContentPanel
 from ui.stock_catalog_panel import StockCatalogPanel, section_label
 from core.activity_checker import DependencyReport
 from core.auto_fixer import AutoFixer
+from core.tboard_replacer import TBoardReplacer, TBoardResult
 from ui.auto_fix_dialog import AutoFixConfirmDialog, AutoFixResultDialog
+from ui.tboard_dialog import TBoardDialog
 from core.consist_editor import ConsistEditor, ConsistHealth, ConsistUsage
 from models.consist import OrderedConsist, StockEntry
 
@@ -156,6 +158,7 @@ class ConsistEditorPage(QWidget):
         self._previewer = None
         self._stock_fixer = None
         self._auto_fixer: AutoFixer | None = None
+        self._tboard_replacer: TBoardReplacer | None = None
         # Consists are read in the background; only the latest one asked for is shown.
         self._loader = PreviewJobs(threads=1, parent=self)
         self._loader.done.connect(self._on_loader_done)
@@ -217,6 +220,11 @@ class ConsistEditorPage(QWidget):
     def set_auto_fixer(self, auto_fixer: AutoFixer | None) -> None:
         """Enables the Auto Fix button for the open consist."""
         self._auto_fixer = auto_fixer
+        self._refresh_button_states()
+
+    def set_tboard_replacer(self, replacer: TBoardReplacer | None) -> None:
+        """Enables the T-Board Replacer button for the open consist."""
+        self._tboard_replacer = replacer
         self._refresh_button_states()
 
     def set_shape_previewer(self, previewer) -> None:
@@ -286,7 +294,7 @@ class ConsistEditorPage(QWidget):
         self._content = ConsistContentPanel(COL_CONTENT)
         self._content.set_exists_fn(self._stock_exists)
         self._content.edited.connect(self._mark_dirty)
-        self._content.edited.connect(self._update_auto_fix_button)
+        self._content.edited.connect(self._update_fix_buttons)
         self._content.current_entry_changed.connect(self._on_content_selected)
         self._content.unit_replaced.connect(
             lambda old, new: self._set_status(
@@ -342,6 +350,13 @@ class ConsistEditorPage(QWidget):
             "from your trainset. Nothing is saved until you click Save Changes.")
         self._auto_fix_btn.clicked.connect(self._run_auto_fix)
         file_row.addWidget(self._auto_fix_btn)
+        self._tboard_btn = QPushButton("T-Board Replacer")
+        self._tboard_btn.setToolTip(
+            "Replace this consist's generic LHB / ICF coaches with coaches carrying a "
+            "train's own boards. Available when nothing in the consist is missing. "
+            "Nothing is saved until you click Save Changes.")
+        self._tboard_btn.clicked.connect(self._run_tboard)
+        file_row.addWidget(self._tboard_btn)
         self._save_btn = QPushButton("Save Changes")
         self._save_btn.setObjectName("primary")
         self._save_btn.clicked.connect(self._save)
@@ -821,7 +836,7 @@ class ConsistEditorPage(QWidget):
         self._save_btn.setEnabled(can_edit)
         self._content.set_editable(can_edit)
         self._catalog.set_editable(can_edit)
-        self._update_auto_fix_button()
+        self._update_fix_buttons()
 
     # ── Auto Fix (the open consist only) ─────────────────────────────────
 
@@ -830,8 +845,8 @@ class ConsistEditorPage(QWidget):
         return [(e.kind.lower(), e.name, e.folder) for e in self._content.entries()
                 if not self._stock_exists(e)]
 
-    def _update_auto_fix_button(self) -> None:
-        if not hasattr(self, "_auto_fix_btn"):
+    def _update_fix_buttons(self) -> None:
+        if not hasattr(self, "_tboard_btn"):
             return
         can_edit = self._current is not None and not self._current.parse_error
         missing = len(self._missing_units()) if can_edit else 0
@@ -839,6 +854,10 @@ class ConsistEditorPage(QWidget):
         self._auto_fix_btn.setObjectName("primary" if missing else "")
         self._auto_fix_btn.style().unpolish(self._auto_fix_btn)
         self._auto_fix_btn.style().polish(self._auto_fix_btn)
+        # Train boards are for consists that work; broken ones need Auto Fix first.
+        self._tboard_btn.setEnabled(
+            self._tboard_replacer is not None and can_edit and not missing
+            and TBoardReplacer.has_generic_coach(self._content.entries()))
 
     def _run_auto_fix(self) -> None:
         missing = self._missing_units()
@@ -913,12 +932,77 @@ class ConsistEditorPage(QWidget):
             self._set_status("Auto Fix found no suitable substitute", theme.WARNING)
         self.status_message.emit(f"Auto Fix: {units} replaced, {left} left")
         AutoFixResultDialog(result, parent=self, pending=True).exec()
-        self._update_auto_fix_button()
+        self._update_fix_buttons()
 
     def _on_auto_fix_error(self, msg: str) -> None:
         self._set_busy(False)
         self._set_status(f"Auto Fix failed: {msg}", theme.ERROR)
         self.status_message.emit(f"Auto Fix failed: {msg}")
+
+    # ── T-Board Replacer (the open consist only) ─────────────────────────
+
+    def _run_tboard(self) -> None:
+        if not self._tboard_replacer or self._current is None:
+            return
+        if self._worker and self._worker.isRunning():
+            return
+        replacer, entries = self._tboard_replacer, self._content.entries()
+        self._set_busy(True, "Checking which train boards are in your trainset…")
+        self._worker = Worker(lambda progress=None: replacer.catalog(entries))
+        self._worker.succeeded.connect(
+            lambda catalog: (self._set_busy(False), self._ask_tboard(entries, catalog)))
+        self._worker.error.connect(self._on_tboard_error)
+        self._worker.start()
+
+    def _ask_tboard(self, entries: list[StockEntry], catalog) -> None:
+        if not catalog.makers:
+            QMessageBox.information(self, "T-Board Replacer",
+                                    "No LHB / ICF coach pack was found in your trainset.")
+            return
+        dialog = TBoardDialog(self._current.name if self._current else "this consist",
+                              catalog.makers, self)
+        if dialog.exec() != TBoardDialog.DialogCode.Accepted:
+            return
+        replacer, number, maker = self._tboard_replacer, dialog.train_number, dialog.maker
+        self._set_busy(True, f"Finding train boards for {number}…")
+        self._worker = Worker(lambda progress=None: replacer.find(entries, number, maker, catalog))
+        self._worker.succeeded.connect(self._on_tboard_done)
+        self._worker.error.connect(self._on_tboard_error)
+        self._worker.start()
+
+    def _on_tboard_done(self, result: TBoardResult) -> None:
+        self._set_busy(False)
+        train = " / ".join(result.numbers)
+        if not result.swaps:
+            text = (f"T-boards not found for train {train} in {result.maker} production.\n\n"
+                    "The generic coaches were kept.")
+            if result.other_makers:
+                text += f"\n\nT-boards for this train are installed from: {', '.join(result.other_makers)}."
+            self._set_status(f"T-boards not found for train {train}", theme.WARNING)
+            self.status_message.emit(f"T-boards not found for train {train}")
+            QMessageBox.information(self, "T-boards not found", text)
+            return
+
+        self._content.replace_wagons(result.swaps)
+        used = ", ".join(f"{count} with {number} boards" for number, count in result.used.items())
+        kept = sum(result.kept.values())
+        status = f"T-boards: replaced {len(result.swaps)} ({used})"
+        if kept:
+            status += f", {kept} kept generic"
+        self._set_status(status + " — click Save Changes to keep it",
+                         theme.WARNING if kept else theme.SUCCESS)
+        self.status_message.emit(status)
+        if kept:
+            lines = "\n".join(f"  • {count} × {name}" for name, count in result.kept.items())
+            QMessageBox.information(
+                self, "Some T-boards not found",
+                f"Replaced {len(result.swaps)} coaches ({used}).\n\n"
+                f"T-boards not found for these, so the generic coaches were kept:\n{lines}")
+
+    def _on_tboard_error(self, msg: str) -> None:
+        self._set_busy(False)
+        self._set_status(f"T-Board Replacer failed: {msg}", theme.ERROR)
+        self.status_message.emit(f"T-Board Replacer failed: {msg}")
 
     def _mark_dirty(self) -> None:
         self._dirty = True
@@ -969,6 +1053,7 @@ class ConsistEditorPage(QWidget):
         if busy:
             self._save_btn.setEnabled(False)
             self._auto_fix_btn.setEnabled(False)
+            self._tboard_btn.setEnabled(False)
             self._content.set_editable(False)
             self._catalog.set_editable(False)
             self._overlay.start(message)

@@ -21,7 +21,7 @@ import numpy as np
 
 from models.shape import ShapeMesh, TextureImage
 
-_MAX_FRAGS = 1_500_000        # per-chunk candidate pixel budget (memory cap)
+_MAX_FRAGS = 400_000          # per-chunk candidate pixel budget (memory cap)
 _MIN_DOUBLE_AREA = 1.2        # skip triangles smaller than ~0.6 px² (invisible)
 _HEAVY_TRIS = 80_000          # above this, supersampling is dropped for speed
 

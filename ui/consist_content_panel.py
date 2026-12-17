@@ -221,6 +221,16 @@ class ConsistContentPanel(QWidget):
             self.edited.emit()
         return changed
 
+    def replace_wagons(self, swaps: dict[int, tuple[str, str]]) -> None:
+        """Swap the wagons at these rows for (name, folder), keeping each
+        unit's place, UiD and flip."""
+        for row, (name, folder) in swaps.items():
+            self._swap(self._list.item(row), "Wagon", name, folder)
+        if swaps:
+            self._update_length()
+            self.current_entry_changed.emit(self.current_entry())
+            self.edited.emit()
+
     def replace_row(self, row: int, kind: str, name: str, folder: str) -> StockEntry | None:
         """Swap the unit at `row` for the given stock (place, UiD and flip kept).
         Returns the old entry, or None if nothing changed."""
