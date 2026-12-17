@@ -7,7 +7,7 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
-## 1.10
+## 2.0
 
 ### Added
 - **T-Board Replacer** – swap a consist's generic LHB and ICF coaches for ones with the train's own boards. In Edit Consists or All Consists, click T-Board Replacer (next to Auto Fix), type the train number and choose whose coaches to use. Boards made for either number of the pair (17015 / 17016) are used. Coaches with no matching board stay generic, and you are told which ones. The button is available when the consist has no missing stock, and nothing is saved until you click Save Changes.
