@@ -5,7 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QAbstractItemView, QComboBox, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QScrollArea, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
@@ -1329,10 +1329,6 @@ class CheckPage(QWidget):
         self._expand_btn = QPushButton("Expand all")
         self._expand_btn.clicked.connect(self._toggle_expand)
 
-        self._export_btn = QPushButton("Export Report")
-        self._export_btn.setToolTip("Save the check result as a text file")
-        self._export_btn.clicked.connect(self._export_report)
-
         self._edit_consists_btn = QPushButton("Edit Consists")
         self._edit_consists_btn.setToolTip("Edit the consists used by this activity")
         self._edit_consists_btn.clicked.connect(self._edit_consists)
@@ -1342,8 +1338,7 @@ class CheckPage(QWidget):
         self._missing_btn.setToolTip("List missing dependencies and fix them")
         self._missing_btn.clicked.connect(self._show_missing_page)
 
-        for button in (self._expand_btn, self._export_btn,
-                       self._edit_consists_btn, self._missing_btn):
+        for button in (self._expand_btn, self._edit_consists_btn, self._missing_btn):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             card.header.addWidget(button)
 
@@ -1380,7 +1375,7 @@ class CheckPage(QWidget):
         for card in (self._stat_passed, self._stat_warning, self._stat_failed):
             card.set_value("—")
 
-        for button in (self._expand_btn, self._export_btn, self._edit_consists_btn):
+        for button in (self._expand_btn, self._edit_consists_btn):
             button.setEnabled(False)
         # The red "danger" style looks enabled even when disabled, so hide it.
         self._missing_btn.hide()
@@ -1499,7 +1494,6 @@ class CheckPage(QWidget):
         self._empty_label.setVisible(not has_rows)
 
         self._expand_btn.setEnabled(has_rows)
-        self._export_btn.setEnabled(True)
         self._edit_consists_btn.setEnabled(True)
         self._missing_btn.setVisible(bool(report.missing))
         self._missing_btn.setText(f"View Missing ({len(report.missing)})")
@@ -1526,13 +1520,3 @@ class CheckPage(QWidget):
         if not self._report:
             return
         self.edit_consists_requested.emit(self._report, self._act_path)
-
-    def _export_report(self) -> None:
-        if not self._report:
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Report", "activity_report.txt", "Text Files (*.txt)"
-        )
-        if path:
-            Path(path).write_text(self._report.to_text(), encoding="utf-8")
-            self.status_message.emit(f"Report saved: {path}")

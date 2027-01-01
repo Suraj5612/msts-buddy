@@ -10,6 +10,7 @@ from services.settings_service import SettingsService
 from services.logger_service import LoggerService
 from services.file_service import FileService
 from services.backup_service import BackupService
+from services.etrain_service import ETrainService
 from services.app_paths import app_root
 from services.elevation import is_admin, msts_folder_writable, relaunch_as_admin
 from version import __version__
@@ -188,7 +189,8 @@ class MainWindow(QMainWindow):
         consist_editor_page.set_consist_editor(consist_editor)
         consist_editor_page.set_stock_fixer(stock_fixer)
         consist_editor_page.set_auto_fixer(AutoFixer(self._fs, stock_fixer, self._logger))
-        tboard_replacer = TBoardReplacer(self._fs, self._logger)
+        tboard_replacer = TBoardReplacer(self._fs, self._logger, self._backup_svc, ETrainService(),
+                                          AutoFixer(self._fs, stock_fixer, self._logger))
         consist_editor_page.set_tboard_replacer(tboard_replacer)
         shape_previewer = ShapePreviewer(self._fs, self._logger)
         consist_editor_page.set_shape_previewer(shape_previewer)

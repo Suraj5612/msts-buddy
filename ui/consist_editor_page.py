@@ -5,7 +5,7 @@ from PySide6.QtCore import QRect, Qt, QSize, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
 from ui import theme
@@ -21,7 +21,7 @@ from core.activity_checker import DependencyReport
 from core.auto_fixer import AutoFixer
 from core.tboard_replacer import TBoardReplacer, TBoardResult
 from ui.auto_fix_dialog import AutoFixConfirmDialog, AutoFixResultDialog
-from ui.tboard_dialog import TBoardDialog
+from ui.tboard_dialog import ActivityTBoardDialog, TBoardDialog
 from core.consist_editor import ConsistEditor, ConsistHealth, ConsistUsage
 from models.consist import OrderedConsist, StockEntry
 
@@ -223,7 +223,8 @@ class ConsistEditorPage(QWidget):
         self._refresh_button_states()
 
     def set_tboard_replacer(self, replacer: TBoardReplacer | None) -> None:
-        """Enables the T-Board Replacer button for the open consist."""
+        """Enables the T-Board Replacer button: for the activity's consists, or
+        (All Consists) for the open one."""
         self._tboard_replacer = replacer
         self._refresh_button_states()
 
@@ -351,11 +352,19 @@ class ConsistEditorPage(QWidget):
         self._auto_fix_btn.clicked.connect(self._run_auto_fix)
         file_row.addWidget(self._auto_fix_btn)
         self._tboard_btn = QPushButton("T-Board Replacer")
-        self._tboard_btn.setToolTip(
-            "Replace this consist's generic LHB / ICF coaches with coaches carrying a "
-            "train's own boards. Available when nothing in the consist is missing. "
-            "Nothing is saved until you click Save Changes.")
-        self._tboard_btn.clicked.connect(self._run_tboard)
+        if self._all_mode:
+            self._tboard_btn.setToolTip(
+                "Replace this consist's generic LHB / ICF coaches with coaches carrying a "
+                "train's own boards. Available when nothing in the consist is missing. "
+                "Nothing is saved until you click Save Changes.")
+            self._tboard_btn.clicked.connect(self._run_tboard)
+        else:
+            self._tboard_btn.setToolTip(
+                "Put train boards on the coaches of all this activity's consists, or remove them")
+            menu = QMenu(self._tboard_btn)
+            menu.addAction("T-Boards → Generic coaches", lambda: self._start_activity_tboard(False))
+            menu.addAction("Generic coaches → T-Boards", lambda: self._start_activity_tboard(True))
+            self._tboard_btn.setMenu(menu)
         file_row.addWidget(self._tboard_btn)
         self._save_btn = QPushButton("Save Changes")
         self._save_btn.setObjectName("primary")
@@ -854,6 +863,9 @@ class ConsistEditorPage(QWidget):
         self._auto_fix_btn.setObjectName("primary" if missing else "")
         self._auto_fix_btn.style().unpolish(self._auto_fix_btn)
         self._auto_fix_btn.style().polish(self._auto_fix_btn)
+        if not self._all_mode:              # works on every consist of the activity
+            self._tboard_btn.setEnabled(self._tboard_replacer is not None and bool(self._usages))
+            return
         # Train boards are for consists that work; broken ones need Auto Fix first.
         self._tboard_btn.setEnabled(
             self._tboard_replacer is not None and can_edit and not missing
@@ -978,6 +990,8 @@ class ConsistEditorPage(QWidget):
                     "The generic coaches were kept.")
             if result.other_makers:
                 text += f"\n\nT-boards for this train are installed from: {', '.join(result.other_makers)}."
+            if result.note:
+                text += f"\n\n{result.note}."
             self._set_status(f"T-boards not found for train {train}", theme.WARNING)
             self.status_message.emit(f"T-boards not found for train {train}")
             QMessageBox.information(self, "T-boards not found", text)
@@ -1003,6 +1017,96 @@ class ConsistEditorPage(QWidget):
         self._set_busy(False)
         self._set_status(f"T-Board Replacer failed: {msg}", theme.ERROR)
         self.status_message.emit(f"T-Board Replacer failed: {msg}")
+
+    # ── T-Board Replacer (every consist of the activity) ─────────────────
+
+    def _run_activity_step(self, message: str, job, on_done) -> None:
+        self._set_busy(True, message)
+        self._worker = Worker(job)
+        self._worker.progress.connect(
+            lambda pct, text: self._overlay.set_progress(pct, f"{message}\n{text}"))
+        self._worker.succeeded.connect(lambda result: (self._set_busy(False), on_done(result)))
+        self._worker.error.connect(self._on_tboard_error)
+        self._worker.start()
+
+    def _start_activity_tboard(self, to_boards: bool) -> None:
+        if not self._tboard_replacer or (self._worker and self._worker.isRunning()):
+            return
+        if self._dirty:                       # the files are read and rewritten
+            QMessageBox.information(self, "T-Board Replacer",
+                                    "Save your changes to the open consist first.")
+            return
+        replacer = self._tboard_replacer
+        consists = [(h.con_path, u.used_by) for u, h in zip(self._usages, self._health)
+                    if h.con_path is not None]
+        self._run_activity_step("Reading consists…",
+                                lambda progress=None: replacer.scan(consists, progress),
+                                lambda scan: self._ask_activity_tboard(scan, to_boards))
+
+    def _ask_activity_tboard(self, scan, to_boards: bool) -> None:
+        consists = [c for c in scan.consists if to_boards or c.boarded or c.missing]
+        if not consists:
+            QMessageBox.information(
+                self, "T-Board Replacer",
+                "This activity has no consist with LHB / ICF coaches." if to_boards else
+                "No consist in this activity has train boards or missing stock.")
+            return
+        dialog = ActivityTBoardDialog(
+            scan, consists, to_boards,
+            SettingsService.instance().get("auto_fix_lhb_maker", ""), self)
+        if dialog.exec() != ActivityTBoardDialog.DialogCode.Accepted:
+            return
+        replacer, selection, makers = self._tboard_replacer, dialog.selection, dialog.makers
+
+        settings = SettingsService.instance()
+        freight = settings.get("auto_fix_freight_maker", "")
+        near = settings.get("auto_fix_near_matches", True)
+
+        def job(progress=None):
+            plans = replacer.plan(selection, scan.catalog, makers, to_boards, progress,
+                                  freight, near)
+            return plans, *replacer.apply(plans, progress)
+
+        self._run_activity_step("Replacing coaches…", job, self._on_activity_tboard_done)
+
+    def _on_activity_tboard_done(self, result) -> None:
+        plans, updated, errors = result
+        saved = [p for p in plans if p.consist.path.name in updated]
+        boards = sum(p.boards for p in saved)
+        generic = sum(p.generic for p in saved)
+        text = (f"Updated {len(updated)} consist(s): {boards} coach(es) with train boards, "
+                f"{generic} generic.")
+        fixed = sum(len(p.fixed) for p in saved)
+        if fixed:
+            text += f"\nFixed {fixed} missing unit(s)."
+        if updated:
+            text += "\n\nRestore the 'TBoard' backup in Backup Manager to undo."
+        lines = []
+        for plan in plans:
+            trains = f" (searched {' / '.join(plan.numbers)})" if plan.numbers else ""
+            lines.append(f"{plan.consist.name}{trains}: {plan.boards} train boards, "
+                         f"{plan.generic} generic")
+            if plan.note:
+                lines.append(f"    {plan.note}")
+            lines.extend(f"    fixed: {item}" for item in dict.fromkeys(plan.fixed))
+            if plan.left:
+                lines.append(f"    no replacement installed for: {', '.join(sorted(set(plan.left)))}")
+        notes = sorted({p.note for p in plans if p.note})
+        if notes:
+            text += "\n\nOnly the number entered was searched:\n" + "\n".join(notes[:5])
+        left = sum(len(p.left) for p in plans)
+        if left:
+            text += f"\n\n{left} coach(es) had no replacement and were left as they were."
+        if errors:
+            text += "\n\nCould not save:\n" + "\n".join(errors)
+        box = QMessageBox(QMessageBox.Icon.Warning if errors or left else QMessageBox.Icon.Information,
+                          "T-Board Replacer", text, QMessageBox.StandardButton.Ok, self)
+        box.setDetailedText("\n".join(lines))
+        box.exec()
+        self.status_message.emit(f"T-Boards: updated {len(updated)} consist(s)")
+        if updated:
+            self._reload_lists()
+            self.stock_refreshed.emit()
 
     def _mark_dirty(self) -> None:
         self._dirty = True

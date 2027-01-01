@@ -7,6 +7,24 @@ after updating, in the "What's new" dialog. tools/make_release.py refuses to
 publish a version that has no section here.
 -->
 
+## 2.1
+
+### Added
+- **T-Boards for a whole activity** – in Check Activity, click Edit Consists, then T-Board Replacer, to change all the activity's consists at once. Choose whose LHB and ICF coaches to use, and which consists to change. A backup is saved first.
+  - **T-Boards → Generic coaches** swaps coaches with train boards for generic ones, mixing the designs installed.
+  - **Generic coaches → T-Boards** puts the train's boards on the coaches, using a generic coach where there is no board. The train number is filled in where it can be read, and you can change it. For a shared rake, type all its numbers (e.g. 17015/10716).
+- **Broken consists fixed at the same time** – missing coaches, engines and wagons in the consists you change are replaced in the same step.
+
+### Changed
+- **Finding the return train** – the T-Board Replacer now checks the return train on etrain.info, as the Auto Builder does, instead of assuming the next number. Without an internet connection, only the number you typed is used.
+- In Edit Consists, the T-Board Replacer button now works on all the activity's consists. To change just one consist, use All Consists.
+- The Export Report button has been removed from Check Activity.
+
+### Fixed
+- **Auto Fix leaving coaches broken** – if no exact match is installed, it now uses the same coach type in another livery, listed under Near matches.
+- **ICF AC 2 tier coaches not recognised** – names such as AC2WW and AC_2_WW are now understood.
+- Auto Fix can now replace Vistadome and camping coaches, coaches whose names say neither LHB nor ICF, level-crossing horns and BTPGLN tankers.
+
 ## 2.0
 
 ### Added
