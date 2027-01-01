@@ -20,6 +20,8 @@ the next one if a file turns out to be unusable:
    - an AI horn (BKS_WAP5_AI_V2 counts as one) for the same loco from any
      maker, otherwise any AI horn;
    - another OHE / tower car;
+   - for a Vistadome coach, another Vistadome, whether or not its name says LHB
+     / ICF or a coach type (same build preferred);
    - a car of the same kind of multiple unit (EMU / MEMU / DEMU / Vande
      Bharat), same role (driving / motor / trailer) and end preferred;
    - for a shipping-line container (CON_MAERSK_A) a 40 ft BLCA / BLCB wagon,
@@ -27,6 +29,9 @@ the next one if a file turns out to be unusable:
    - for a BLCA / BLCB whose name gives no size, one of the same type with the
      same kind of load (tank / container / none).
 4. For a BOXN-HS wagon with none installed, a plain BOXN with the same cargo.
+5. For a coach, after every exact match, the same coach type in another livery
+   or service (a near match). A coach whose name says neither LHB nor ICF gets
+   ICF first, then LHB.
 
 LHB coaches come from the maker the user picks (VG or BGPro) when it has a
 match, otherwise from the other. Freight wagons likewise come first from the
@@ -84,6 +89,11 @@ def _words(text: str) -> str:
     text = re.sub(r"(CHAIRCAR|SECONDCLASS|SLEEPER|PANTRY|SLRD|SLR|SLP|HCPV|EOG|GS|"
                   r"EMPTY|FULL|LOADED)(\d+)", r"\1 \2 ", text)
     text = re.sub(rf"(?<![A-Z])({_CARGO_PATTERN})(\d+)", r"\1 \2 ", text)
+    text = re.sub(r"(?<![A-Z])(AC[123]|2S|CC)(WW)", r"\1 \2 ", text)     # AC2WW
+    text = re.sub(r"(?<![A-Z])(CC)(\d+)", r"\1 \2 ", text)                 # CC1
+    text = re.sub(r"(?<![A-Z])(GS)(DD|RLD)", r"\1 \2", text)                # GSDD, GSRLD
+    text = re.sub(r"(?<![A-Z])(BCNHL|BCNA|BOXN|BRN)(RED|BLUE|GREEN|BROWN)", r"\1 \2", text)
+    text = re.sub(r"PARCEL ?SLR", "PARCEL", text)                            # a parcel van
     return f" {' '.join(text.split())} "
 
 
@@ -144,8 +154,8 @@ _COACH_TYPES = [
     ("CC",   r"CHAIRCAR AC|AC CHAIRCAR|ACCC|AC CC|ACC"),
     ("2S",   r"CHAIRCAR|2S CC|2S WW|2S|CC"),
     ("3E",   r"AC 3 TIER ECONOMY|3 TIER ECONOMY|3AC ECONOMY|3E"),
-    ("3A",   r"AC 3 TIER|AC3|3AC|3A"),
-    ("2A",   r"AC 2 TIER|AC2|2AC|2A"),
+    ("3A",   r"AC 3 TIER|AC 3(?= (?:WW|UTK|UKT|UTKRISHT) )|AC3|3AC|3A"),
+    ("2A",   r"AC 2 TIER|AC 2(?= (?:WW|UTK|UKT|UTKRISHT) )|AC2|2AC|2A"),
     ("1A",   r"AC FIRST|FIRST AC|AC1|1AC|1A"),
     ("SL",   r"SLEEPER|SLP|SL"),
     ("SLR",  r"SLRD|SLR"),
@@ -181,15 +191,17 @@ _STYLES = {
 }
 
 
-def _coach_signature(name: str, folder: str) -> Signature | None:
+def _coach_signature(name: str, folder: str, any_build: bool = False) -> Signature | None:
+    """`any_build`: also describe a coach that says neither LHB nor ICF (its
+    family is then ""), to look for a stand-in for it."""
     words = _tokens(name, folder)
     # "UKT" is a common misspelling of Utkrisht in stock file names.
     utkrisht = bool(words & {"UTK", "UKT", "UTKRISHT"}) or "UTKRISHT" in name.upper()
     lhb = "LHB" in words or "LHB" in name.upper() or "LHB" in folder.upper().split("_")
     icf = "ICF" in words or utkrisht
-    if lhb == icf:                       # neither, or contradictory
+    if lhb == icf and (lhb or not any_build):    # contradictory, or neither
         return None
-    family = "LHB" if lhb else "ICF"
+    family = "LHB" if lhb else "ICF" if icf else ""
 
     text = _words(_TRAIN_NUMBER.sub(" ", name))
     found = set()
@@ -213,7 +225,7 @@ def _coach_signature(name: str, folder: str) -> Signature | None:
     # Jan Shatabdi packs number their chair cars AC1, AC2..., so there "AC1"
     # does not reliably mean first class.
     if "Jan Shatabdi" in styles and coach_type in ("1A", "2A", "3A"):
-        return None
+        coach_type = "CC"                # it has no sleeping or first class coaches
     livery = ""
     if family == "ICF":
         livery = "Utkrisht" if utkrisht else "blue"
@@ -226,7 +238,7 @@ def _coach_signature(name: str, folder: str) -> Signature | None:
 
 _FREIGHT_TYPE = re.compile(
     r"(?<= )(BOXN HL|BOXNHL|BOXN HS|BOXNHS|BOXN|BCNHL|BCNA HS|BCNAHS|BCNA|BCN|BRNA|BRN|"
-    r"BLCA|BLCB|BTPN|BTFLN|BOBRN|BOBYN|BOST|BCCW|BCFC)(?=\d* )")
+    r"BLCA|BLCB|BTPGLN|BTPN|BTFLN|BOBRN|BOBYN|BOST|BCCW|BCFC)(?=\d* )")
 _LOADED = {"LD", "LOADED", "LOAD", "FULL"}
 
 # Freight wagon types close enough to stand in for one another when nothing of
@@ -323,6 +335,33 @@ def _ohe_signature(name: str, folder: str) -> Signature | None:
     return None
 
 
+# ── Vistadome and camping coaches ─────────────────────────────────────────────
+
+# Their names often give no build (LHB / ICF) or coach type, and no other coach
+# can stand in for one, so each is a kind of its own.
+_SPECIAL_COACHES = {
+    "Vistadome": re.compile(r"VISTA ?DOME|VISTA ?COACH| VDOME"),
+    "camping": re.compile(r" CAMPING "),
+}
+
+
+def _special_kind(text: str) -> str:
+    words = _words(text)
+    return next((kind for kind, p in _SPECIAL_COACHES.items() if p.search(words)), "")
+
+
+def _special_signature(name: str, folder: str) -> Signature | None:
+    kind = _special_kind(name)
+    if not kind:
+        # Such a pack's folder may also hold ordinary coaches or a power car.
+        kind = _special_kind(folder)
+        if not kind or _tokens(name) & {"EOG", "SLR", "SLRD", "PANTRY"}:
+            return None
+    words = _tokens(name, folder)
+    family = "LHB" if "LHB" in words else "ICF" if "ICF" in words else ""
+    return Signature("special", (kind, family), f"{kind} coach")
+
+
 # ── AI horns ──────────────────────────────────────────────────────────────────
 
 # What an AI horn is made for, beyond plain loco classes.
@@ -330,10 +369,14 @@ _HORN_TARGETS = {"MEMU", "DEMU", "EMU", "VB", "ALCO", "EMD", "WCAM"}
 
 
 def _is_ai_horn(kind: str, name: str, folder: str) -> bool:
-    if "HORN" in f"{name} {folder}".upper():
+    text = f"{name} {folder}".upper()
+    if "HORN" in text or "HONKER" in text:
         return True
     # BKS packs: BKS_WAP5_AI_V2.wag is an AI horn wagon.
-    return kind == "wagon" and "AI" in _tokens(name)
+    if kind != "wagon":
+        return False
+    # Level-crossing horn wagons: WAG9_Crossing in a folder "AI WAG9".
+    return "AI" in _tokens(name) or ("CROSSING" in text and "AI" in _tokens(folder))
 
 
 def _horn_targets(text: str) -> set[str]:
@@ -358,6 +401,8 @@ def signature(kind: str, name: str, folder: str) -> Signature | None:
     if _is_ai_horn(kind, name, folder):
         return Signature("horn", (), "AI horn")
     if sig := _ohe_signature(name, folder) or _unit_signature(name, folder):
+        return sig
+    if kind == "wagon" and (sig := _special_signature(name, folder)):
         return sig
     if kind == "engine":
         return _engine_signature(name, folder)
@@ -574,6 +619,16 @@ class StockMatcher:
                 for stock, note in tier.items():
                     found.setdefault(stock, note)
 
+        # A coach with no exact match gets the same coach type in another
+        # livery; one that says neither LHB nor ICF is matched by type alone.
+        if kind == "wagon":
+            loose = wanted if wanted and wanted.category == "coach" else None
+            if wanted is None:
+                loose = _coach_signature(name, folder, any_build=True)
+            if loose:
+                for stock, note in self._near_coach(loose, name, folder).items():
+                    found.setdefault(stock, note)
+
         if found:
             return Match([Candidate(*stock, note) for stock, note in found.items()])
         if wanted is None:
@@ -626,6 +681,28 @@ class StockMatcher:
             [(s, g) for s, g in pool if g.key[0] in related and g.key[0] != wagon],
             lambda g: f"{label(g)} in place of {wanted.description.removesuffix(' wagon')}"))
         return tiers
+
+    def _near_coach(self, wanted: Signature, name: str, folder: str) -> dict[Stock, str]:
+        """Coaches of the same type (an EOG for an SLR and back), any livery, of
+        the same build and track gauge; the closest first."""
+        family, coach_type, styles, livery = wanted.key
+        gauges = {"metre gauge", "narrow gauge"}
+        swap = self._END_CAR_SWAP.get(coach_type)
+
+        def order(item: tuple[Stock, Signature]):
+            (other_name, other_folder), sig = item
+            other_family, other_type, other_styles, other_livery = sig.key
+            return (other_type != coach_type,
+                    not family and other_family != "ICF",
+                    len(styles ^ other_styles), other_livery != livery,
+                    other_family == "LHB" and bool(self._lhb_preference)
+                    and lhb_maker(other_name, other_folder) != self._lhb_preference,
+                    -_similarity(name, other_name), other_name.casefold())
+
+        items = [(stock, sig) for stock, sig in self._by_category.get(("wagon", "coach"), [])
+                 if sig.key[1] in (coach_type, swap) and (not family or sig.key[0] == family)
+                 and sig.key[2] & gauges == styles & gauges]
+        return {stock: NEAR_MATCH + sig.description for stock, sig in sorted(items, key=order)}
 
     # Brake / power cars at the rake ends: a maker that builds one but not the
     # other (BGPro's LHB rakes have EOG cars, no SLR) uses it for both.
@@ -777,6 +854,18 @@ class StockMatcher:
             pool, key=lambda item: (
                 not (_horn_targets(f"{item[0][0]} {item[0][1]}") & targets),
                 item[0][0].split("_")[0].casefold() != prefix,
+                -_similarity(name, item[0][0]), item[0][0].casefold()))]
+
+    def _rank_special(self, wanted, name, folder, pool) -> list[Stock]:
+        """Every installed coach of the same special kind: one named as such and
+        without a train number first, then the same build and folder."""
+        kind, family = wanted.key
+        return [s for s, _ in sorted(
+            ((s, sig) for s, sig in pool if sig.key[0] == kind), key=lambda item: (
+                _special_kind(item[0][0]) != kind,
+                bool(_TRAIN_NUMBER.search(item[0][0])),
+                bool(family) and item[1].key[1] != family,
+                item[0][1].casefold() != folder.casefold(),
                 -_similarity(name, item[0][0]), item[0][0].casefold()))]
 
     def _rank_ohe(self, wanted, name, folder, pool) -> list[Stock]:

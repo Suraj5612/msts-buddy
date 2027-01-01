@@ -192,7 +192,7 @@ class AutoFixResultDialog(ScreenFittedDialog):
         exact = [i for i in result.replaced if not i.near]
         if near:
             message += (f"\n{len(near):,} of them {'are near matches' if len(near) != 1 else 'is a near match'}"
-                        " (another load state, cargo or wagon type) — check the Near matches tab.")
+                        " (another livery, load state, cargo or wagon type) — check the Near matches tab.")
         level = "warning" if left or near or result.errors else "success"
         if result.errors:
             message += f"\n{len(result.errors)} problem(s) while updating files — see the Problems tab."
